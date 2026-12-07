@@ -3,7 +3,7 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { generateCustomerQuotationPdf } from "@/lib/kbx-quotation-pdf";
+import { generateCustomerQuotationPdf } from "@/app/lib/kbx-quotation-pdf";
 
 type ItemType = "material" | "hardware" | "processing" | "accessory";
 type CabinetType = "BC" | "DC" | "UC" | "TC";
