@@ -783,7 +783,7 @@ export default function PricingAndQuotationsPage() {
                 <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-[#910B0A]">Workflow</p>
                 <h2 className="mt-2 text-xl font-semibold">Create a project estimate</h2>
                 <p className="mt-2 max-w-xl text-sm leading-6 text-black/45">
-                  Enter the client's details, configure each wall and cabinet division,
+                Enter the client&apos;s details , configure each wall and cabinet division,
                   select materials and accessories, then review the costing.
                 </p>
                 <button onClick={() => setActiveTab("New Quotation")} className="mt-6 rounded-full bg-[#910B0A] px-5 py-3 text-xs font-semibold text-white">
