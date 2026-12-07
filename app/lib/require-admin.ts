@@ -1,7 +1,20 @@
+
 import { NextResponse } from "next/server";
+import type { User } from "@supabase/supabase-js";
 import { createSupabaseServerClient } from "./supabase-server";
 
-export async function requireAdmin() {
+type AdminAuthResult =
+  | {
+      authorized: false;
+      response: NextResponse;
+    }
+  | {
+      authorized: true;
+      response: null;
+      user: User;
+    };
+
+export async function requireAdmin(): Promise<AdminAuthResult> {
   const adminEmail = process.env.KBX_ADMIN_EMAIL
     ?.trim()
     .toLowerCase();
@@ -10,7 +23,10 @@ export async function requireAdmin() {
     return {
       authorized: false,
       response: NextResponse.json(
-        { success: false, error: "Admin access is not configured." },
+        {
+          success: false,
+          error: "Admin access is not configured.",
+        },
         { status: 500 }
       ),
     };
@@ -31,7 +47,10 @@ export async function requireAdmin() {
     return {
       authorized: false,
       response: NextResponse.json(
-        { success: false, error: "Unauthorized." },
+        {
+          success: false,
+          error: "Unauthorized.",
+        },
         { status: 401 }
       ),
     };

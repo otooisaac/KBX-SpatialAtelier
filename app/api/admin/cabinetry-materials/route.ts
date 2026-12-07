@@ -1,8 +1,7 @@
 
-
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { requireAdmin } from "@/lib/require-admin";
+import { requireAdmin } from "../../../lib/require-admin";
 
 function getSupabaseAdmin() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -20,7 +19,45 @@ function getSupabaseAdmin() {
   });
 }
 
-// GET: Retrieve all cabinetry materials with signed image URLs
+function errorResponse(message: string, status = 400) {
+  return NextResponse.json(
+    { success: false, error: message },
+    { status }
+  );
+}
+
+function cleanString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+
+  const cleaned = value.trim();
+  return cleaned || null;
+}
+
+function validPrice(value: unknown): number | null {
+  const price = Number(value);
+
+  if (!Number.isFinite(price) || price < 0) {
+    return null;
+  }
+
+  return price;
+}
+
+const allowedFields = [
+  "material_name",
+  "category",
+  "item_type",
+  "thickness",
+  "dimensions",
+  "colour",
+  "unit",
+  "description",
+  "image_path",
+  "unit_price",
+  "is_active",
+] as const;
+
+// GET: Retrieve catalogue items
 export async function GET() {
   const auth = await requireAdmin();
 
@@ -68,17 +105,14 @@ export async function GET() {
   } catch (error) {
     console.error("Materials fetch error:", error);
 
-    return NextResponse.json(
-      {
-        success: false,
-        error: "Unable to retrieve materials.",
-      },
-      { status: 500 }
+    return errorResponse(
+      "Unable to retrieve catalogue items.",
+      500
     );
   }
 }
 
-// POST: Add a new cabinetry material
+// POST: Add a new catalogue item
 export async function POST(request: Request) {
   const auth = await requireAdmin();
 
@@ -89,41 +123,20 @@ export async function POST(request: Request) {
   try {
     const body = await request.json();
 
-    const materialName =
-      typeof body.material_name === "string"
-        ? body.material_name.trim()
-        : "";
-
-    const category =
-      typeof body.category === "string"
-        ? body.category.trim()
-        : "";
-
-    const unit =
-      typeof body.unit === "string"
-        ? body.unit.trim()
-        : "";
+    const materialName = cleanString(body.material_name);
+    const category = cleanString(body.category);
+    const unit = cleanString(body.unit);
 
     if (!materialName || !category || !unit) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: "Material name, category and unit are required.",
-        },
-        { status: 400 }
+      return errorResponse(
+        "Item name, category and unit are required."
       );
     }
 
-    const unitPrice = Number(body.unit_price ?? 0);
+    const unitPrice = validPrice(body.unit_price ?? 0);
 
-    if (!Number.isFinite(unitPrice) || unitPrice < 0) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: "Enter a valid unit price.",
-        },
-        { status: 400 }
-      );
+    if (unitPrice === null) {
+      return errorResponse("Enter a valid unit price.");
     }
 
     const supabase = getSupabaseAdmin();
@@ -133,19 +146,14 @@ export async function POST(request: Request) {
       .insert({
         material_name: materialName,
         category,
-        brand: body.brand || null,
-        description: body.description || null,
-        thickness: body.thickness || null,
-        dimensions: body.dimensions || null,
-        colour: body.colour || null,
-        finish: body.finish || null,
+        item_type: cleanString(body.item_type) || "material",
+        thickness: cleanString(body.thickness),
+        dimensions: cleanString(body.dimensions),
+        colour: cleanString(body.colour),
         unit,
+        description: cleanString(body.description),
+        image_path: cleanString(body.image_path),
         unit_price: unitPrice,
-        supplier_name: body.supplier_name || null,
-        supplier_contact: body.supplier_contact || null,
-        image_url: null,
-        image_path: body.image_path || null,
-        notes: body.notes || null,
         is_active: body.is_active ?? true,
       })
       .select()
@@ -158,14 +166,122 @@ export async function POST(request: Request) {
       material: data,
     });
   } catch (error) {
-    console.error("Material save error:", error);
+    console.error("Material creation error:", error);
 
-    return NextResponse.json(
-      {
-        success: false,
-        error: "Unable to save material.",
-      },
-      { status: 500 }
+    return errorResponse(
+      "Unable to create catalogue item.",
+      500
+    );
+  }
+}
+
+// PATCH: Update an existing catalogue item
+export async function PATCH(request: Request) {
+  const auth = await requireAdmin();
+
+  if (!auth.authorized) {
+    return auth.response;
+  }
+
+  try {
+    const body = await request.json();
+    const id = cleanString(body.id);
+
+    if (!id) {
+      return errorResponse("Catalogue item ID is required.");
+    }
+
+    const updates: Record<string, unknown> = {};
+
+    for (const field of allowedFields) {
+      if (body[field] === undefined) continue;
+
+      if (field === "unit_price") {
+        const price = validPrice(body.unit_price);
+
+        if (price === null) {
+          return errorResponse("Enter a valid unit price.");
+        }
+
+        updates.unit_price = price;
+      } else if (field === "is_active") {
+        if (typeof body.is_active !== "boolean") {
+          return errorResponse("Invalid active status.");
+        }
+
+        updates.is_active = body.is_active;
+      } else {
+        updates[field] = cleanString(body[field]);
+      }
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return errorResponse("No valid changes were provided.");
+    }
+
+    const supabase = getSupabaseAdmin();
+
+    const { data, error } = await supabase
+      .from("cabinetry_materials")
+      .update(updates)
+      .eq("id", id)
+      .select()
+      .single();
+
+    if (error) throw error;
+
+    return NextResponse.json({
+      success: true,
+      material: data,
+    });
+  } catch (error) {
+    console.error("Material update error:", error);
+
+    return errorResponse(
+      "Unable to update catalogue item.",
+      500
+    );
+  }
+}
+
+// DELETE: Deactivate an item instead of permanently deleting it
+export async function DELETE(request: Request) {
+  const auth = await requireAdmin();
+
+  if (!auth.authorized) {
+    return auth.response;
+  }
+
+  try {
+    const body = await request.json();
+    const id = cleanString(body.id);
+
+    if (!id) {
+      return errorResponse("Catalogue item ID is required.");
+    }
+
+    const supabase = getSupabaseAdmin();
+
+    const { data, error } = await supabase
+      .from("cabinetry_materials")
+      .update({ is_active: false })
+      .eq("id", id)
+      .select()
+      .single();
+
+    if (error) throw error;
+
+    return NextResponse.json({
+      success: true,
+      material: data,
+      message: "Catalogue item deactivated successfully.",
+    });
+  } catch (error) {
+    console.error("Material deactivation error:", error);
+
+    return errorResponse(
+      "Unable to deactivate catalogue item.",
+      500
     );
   }
 }
