@@ -133,6 +133,17 @@ const num = (value: string | number) => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 };
 
+const sheetAreaM2 = (dimensions?: string) => {
+  if (!dimensions) return 0;
+  const match = dimensions.match(/(\d+(?:\.\d+)?)\s*[×x]\s*(\d+(?:\.\d+)?)(?:\s*(ft|feet|cm|mm))?/i);
+  if (!match) return 0;
+  const first = Number(match[1]);
+  const second = Number(match[2]);
+  const unit = (match[3] || "ft").toLowerCase();
+  const factor = unit === "ft" || unit === "feet" ? 0.3048 : unit === "mm" ? 0.001 : 0.01;
+  return first * factor * second * factor;
+};
+
 const makeId = () =>
   typeof crypto !== "undefined" && crypto.randomUUID
     ? crypto.randomUUID()
@@ -145,9 +156,9 @@ const makeDivision = (type: CabinetType = "BC"): Division => ({
   quantity: 1,
   height: type === "TC" ? 220 : type === "UC" ? 70 : 85,
   depth: type === "UC" ? 35 : 60,
-  doors: 2,
+  doors: type === "DC" ? 0 : 2,
   drawers: type === "DC" ? 3 : 0,
-  shelves: 1,
+  shelves: type === "DC" ? 0 : 1,
   glassDoors: 0,
 });
 
@@ -226,9 +237,14 @@ export default function PricingAndQuotationsPage() {
   const [walls, setWalls] = useState<WallRun[]>([makeWall(0)]);
   const [roomHeight, setRoomHeight] = useState("240");
 
-  const [selectedBoardIds, setSelectedBoardIds] = useState<string[]>(["m2"]);
+  const [boardSelectionByType, setBoardSelectionByType] = useState<Record<CabinetType, string>>({
+    BC: "m2",
+    DC: "m2",
+    UC: "m2",
+    TC: "m2",
+  });
   const [boardQuantities, setBoardQuantities] = useState<Record<string, string>>({});
-  const [backPanelSheets, setBackPanelSheets] = useState("0");
+  const [backPanelSheets, setBackPanelSheets] = useState("");
   const [worktopLength, setWorktopLength] = useState("0");
   const [worktopDepth, setWorktopDepth] = useState("60");
   const [worktopSheets, setWorktopSheets] = useState("");
@@ -358,47 +374,89 @@ export default function PricingAndQuotationsPage() {
       .reduce((sum, division) => sum + num(division.quantity), 0) * 2
   );
 
-  const boardLines: QuoteLine[] = selectedBoardIds.flatMap((id) => {
-    const item = itemById(id);
-    if (!item) return [];
+  // Preliminary 18mm board estimate from cabinet components, allocated by cabinet type.
+  // This is an area estimate with a waste allowance, not an optimized cutting layout.
+  const cabinetTypes: CabinetType[] = ["BC", "DC", "UC", "TC"];
+  const boardCatalogue = activeCatalogue.filter(
+    (item) =>
+      item.category === "Boards" &&
+      item.item_type === "material" &&
+      !item.material_name.toLowerCase().includes("back panel") &&
+      (item.thickness?.toLowerCase().includes("18") || item.material_name.toLowerCase().includes("18mm")) &&
+      sheetAreaM2(item.dimensions) > 0
+  );
 
-    const manualQuantity = num(boardQuantities[id] || "");
-    const dimensions = (item.dimensions || "").match(
-      /(\d+(?:\.\d+)?)\s*[×x]\s*(\d+(?:\.\d+)?)/i
-    );
+  const cabinetBoardAreas = divisions.reduce(
+    (totals, division) => {
+      const count = num(division.quantity);
+      const width = num(division.width);
+      const height = num(division.height);
+      const depth = num(division.depth);
+      const shelves = division.type === "DC" ? 0 : num(division.shelves);
+      const doors = division.type === "DC" ? 0 : Math.max(0, num(division.doors) - num(division.glassDoors));
+      const drawers = division.type === "DC" ? num(division.drawers) : 0;
 
-    const sheetArea = dimensions
-      ? Number(dimensions[1]) * Number(dimensions[2]) * 0.092903
-      : 0;
+      // Carcass: two sides, top and bottom, plus configured fixed/adjustable shelves.
+      const carcassArea = (2 * height * depth + 2 * width * depth + shelves * width * depth) / 10000;
+      // Solid doors only; glass doors are excluded from 18mm board area.
+      const doorArea = doors > 0 ? (width * height * (doors / Math.max(1, num(division.doors)))) / 10000 : 0;
+      // Drawer fronts use a preliminary 15cm front height per drawer.
+      const drawerFrontArea = (drawers * width * 15) / 10000;
+      // Drawer box sides and front/back, using a 12cm nominal box height.
+      const drawerBoxArea = drawers * ((2 * depth * 12 + 2 * Math.max(0, width - 8) * 12) / 10000);
+      totals[division.type] += (carcassArea + doorArea + drawerFrontArea + drawerBoxArea) * count;
+      return totals;
+    },
+    { BC: 0, DC: 0, UC: 0, TC: 0 } as Record<CabinetType, number>
+  );
 
-    const estimatedQuantity = sheetArea
-      ? Math.ceil((totalWallArea * 1.15) / sheetArea)
-      : 0;
-
-    const quantity = manualQuantity || estimatedQuantity;
-
-    return quantity > 0
-      ? [{
-          id: `board-${id}`,
-          description: item.material_name,
-          quantity,
-          unit: item.unit,
-          unitPrice: item.unit_price,
-          group: "material",
-        }]
-      : [];
+  const boardAllocations = cabinetTypes.flatMap((type) => {
+    const boardId = boardSelectionByType[type];
+    const item = boardCatalogue.find((entry) => entry.id === boardId);
+    if (!item || cabinetBoardAreas[type] <= 0) return [];
+    const sheetArea = sheetAreaM2(item.dimensions);
+    const automaticSheets = Math.ceil((cabinetBoardAreas[type] * 1.15) / sheetArea);
+    const overrideKey = `${type}:${boardId}`;
+    const override = boardQuantities[overrideKey];
+    const quantity = override !== undefined && override.trim() !== "" ? num(override) : automaticSheets;
+    return [{ type, boardId, item, area: cabinetBoardAreas[type], automaticSheets, quantity }];
   });
+
+  const boardLines: QuoteLine[] = boardAllocations
+    .filter((allocation) => allocation.quantity > 0)
+    .map((allocation) => ({
+      id: `board-${allocation.type}-${allocation.boardId}`,
+      description: `${allocation.item.material_name} — ${allocation.type} cabinets`,
+      quantity: allocation.quantity,
+      unit: allocation.item.unit,
+      unitPrice: allocation.item.unit_price,
+      group: "material",
+    }));
+
+  const total18mmBoardArea = Object.values(cabinetBoardAreas).reduce((sum, area) => sum + area, 0);
 
   const backPanelItem = activeCatalogue.find(
     (item) => item.material_name.toLowerCase().includes("back panel")
   );
 
+  const backPanelAreaM2 = divisions.reduce(
+    (sum, division) => sum + (num(division.width) * num(division.height) * num(division.quantity)) / 10000,
+    0
+  );
+  const backPanelSheetArea = sheetAreaM2(backPanelItem?.dimensions);
+  const estimatedBackPanelSheets = backPanelSheetArea
+    ? Math.ceil((backPanelAreaM2 * 1.10) / backPanelSheetArea)
+    : 0;
+  const backPanelQuantity = backPanelSheets.trim() === ""
+    ? estimatedBackPanelSheets
+    : num(backPanelSheets);
+
   const backPanelLines: QuoteLine[] =
-    num(backPanelSheets) > 0 && backPanelItem
+    backPanelQuantity > 0 && backPanelItem
       ? [{
           id: "back-panel",
           description: backPanelItem.material_name,
-          quantity: num(backPanelSheets),
+          quantity: backPanelQuantity,
           unit: backPanelItem.unit,
           unitPrice: backPanelItem.unit_price,
           group: "material",
@@ -934,7 +992,7 @@ export default function PricingAndQuotationsPage() {
                                 <select value={division.type} onChange={(e) => {
                                   const type = e.target.value as CabinetType;
                                   const defaults = makeDivision(type);
-                                  updateDivision(wall.id, division.id, { type, height: defaults.height, depth: defaults.depth, drawers: defaults.drawers });
+                                  updateDivision(wall.id, division.id, { type, height: defaults.height, depth: defaults.depth, drawers: defaults.drawers, doors: defaults.doors, shelves: defaults.shelves, glassDoors: 0 });
                                 }} className="w-full rounded-xl border border-black/10 bg-white px-3 py-3 text-sm">
                                   <option value="BC">Base cabinet (BC)</option>
                                   <option value="DC">Drawer cabinet (DC)</option>
@@ -953,10 +1011,16 @@ export default function PricingAndQuotationsPage() {
                               <Field label="Quantity" value={division.quantity} onChange={(v) => updateDivision(wall.id, division.id, { quantity: num(v) })} type="number" min={1} />
                               <Field label="Cabinet height (cm)" value={division.height} onChange={(v) => updateDivision(wall.id, division.id, { height: num(v) })} type="number" min={1} />
                               <Field label="Cabinet depth (cm)" value={division.depth} onChange={(v) => updateDivision(wall.id, division.id, { depth: num(v) })} type="number" min={1} />
-                              <Field label="Doors per cabinet" value={division.doors} onChange={(v) => updateDivision(wall.id, division.id, { doors: num(v) })} type="number" min={0} />
-                              <Field label="Drawers per cabinet" value={division.drawers} onChange={(v) => updateDivision(wall.id, division.id, { drawers: num(v) })} type="number" min={0} />
-                              <Field label="Shelves per cabinet" value={division.shelves} onChange={(v) => updateDivision(wall.id, division.id, { shelves: num(v) })} type="number" min={0} />
-                              <Field label="Glass doors per cabinet" value={division.glassDoors} onChange={(v) => updateDivision(wall.id, division.id, { glassDoors: Math.min(num(v), num(division.doors)) })} type="number" min={0} />
+                              {division.type !== "DC" && (
+                                <>
+                                  <Field label="Doors per cabinet" value={division.doors} onChange={(v) => updateDivision(wall.id, division.id, { doors: num(v), glassDoors: Math.min(division.glassDoors, num(v)) })} type="number" min={0} />
+                                  <Field label="Shelves per cabinet" value={division.shelves} onChange={(v) => updateDivision(wall.id, division.id, { shelves: num(v) })} type="number" min={0} />
+                                  <Field label="Glass doors per cabinet" value={division.glassDoors} onChange={(v) => updateDivision(wall.id, division.id, { glassDoors: Math.min(num(v), num(division.doors)) })} type="number" min={0} />
+                                </>
+                              )}
+                              {division.type === "DC" && (
+                                <Field label="Drawers per cabinet" value={division.drawers} onChange={(v) => updateDivision(wall.id, division.id, { drawers: num(v), doors: 0, shelves: 0, glassDoors: 0 })} type="number" min={1} />
+                              )}
                             </div>
                             {division.glassDoors > 0 && (
                               <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-800">
@@ -983,34 +1047,58 @@ export default function PricingAndQuotationsPage() {
                 <h2 className="mt-2 text-lg font-semibold">Boards & worktop materials</h2>
                 <p className="mt-1 text-xs text-black/45">Select the board types used in this project. Enter a quantity to override the preliminary estimate.</p>
 
-                <div className="mt-5 space-y-3">
-                  {activeCatalogue.filter((item) => item.category === "Boards" && item.item_type === "material").map((item) => (
-                    <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-black/[0.07] p-4">
-                      <label className="flex min-w-0 flex-1 items-start gap-3">
-                        <input type="checkbox" checked={selectedBoardIds.includes(item.id)} onChange={(e) => setSelectedBoardIds((previous) => e.target.checked ? [...previous, item.id] : previous.filter((id) => id !== item.id))} className="mt-1 h-4 w-4 accent-[#910B0A]" />
-                        <span>
-                          <span className="block text-sm font-semibold">{item.material_name}</span>
-                          <span className="mt-1 block text-xs text-black/45">{item.dimensions} · {item.thickness || "Board"} · {money(item.unit_price)} / {item.unit}</span>
-                        </span>
-                      </label>
-                      {selectedBoardIds.includes(item.id) && (
-                        <div className="w-28">
-                          <label className="text-[10px] font-semibold uppercase tracking-wider text-black/45">Sheets</label>
-                          <input type="number" min="0" placeholder="Auto" value={boardQuantities[item.id] || ""} onChange={(e) => setBoardQuantities((previous) => ({ ...previous, [item.id]: e.target.value }))} className="mt-1 w-full rounded-lg border border-black/10 px-3 py-2 text-sm" />
+                <div className="mt-5 space-y-4">
+                  {cabinetTypes.map((type) => {
+                    const selectedId = boardSelectionByType[type];
+                    const selectedItem = boardCatalogue.find((item) => item.id === selectedId);
+                    const allocation = boardAllocations.find((entry) => entry.type === type);
+                    const overrideKey = `${type}:${selectedId}`;
+                    return (
+                      <div key={type} className="rounded-2xl border border-black/[0.07] p-4">
+                        <div className="grid gap-3 sm:grid-cols-[1fr_1fr] sm:items-end">
+                          <label className="block">
+                            <span className="mb-2 block text-[10px] font-semibold uppercase tracking-wider text-black/45">{type} board selection</span>
+                            <select
+                              value={selectedId}
+                              onChange={(e) => setBoardSelectionByType((previous) => ({ ...previous, [type]: e.target.value }))}
+                              className="w-full rounded-xl border border-black/10 bg-white px-3 py-3 text-sm"
+                            >
+                              <option value="">Select board</option>
+                              {boardCatalogue.map((item) => (
+                                <option key={item.id} value={item.id}>{item.material_name} · {item.dimensions || "Sheet size not set"}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <Field
+                            label={`Sheets override · Auto ${allocation?.automaticSheets ?? 0}`}
+                            value={boardQuantities[overrideKey] || ""}
+                            onChange={(value) => setBoardQuantities((previous) => ({ ...previous, [overrideKey]: value }))}
+                            type="number"
+                            min={0}
+                            placeholder="Use automatic estimate"
+                          />
                         </div>
-                      )}
-                    </div>
-                  ))}
+                        <div className="mt-3 flex flex-wrap justify-between gap-2 text-xs text-black/50">
+                          <span>Estimated component area: {(cabinetBoardAreas[type] || 0).toFixed(2)} m²</span>
+                          <span>{selectedItem ? `${money(selectedItem.unit_price)} / ${selectedItem.unit}` : "Choose a board"}</span>
+                          <strong className="text-[#910B0A]">{allocation?.quantity ?? 0} sheet(s)</strong>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="mt-4 rounded-xl bg-[#f7f7f5] p-4 text-xs leading-5 text-black/55">
+                  Each cabinet category has its own board selection and sheet estimate. The estimate includes a 15% waste allowance. It uses approximate component areas and does not optimize part nesting, grain direction, kerf or workshop cutting constraints.
                 </div>
 
                 <div className="mt-5 grid gap-4 sm:grid-cols-2">
-                  <Field label="Back panel sheets" value={backPanelSheets} onChange={setBackPanelSheets} type="number" min={0} />
+                  <Field label={`4mm back-panel sheets (estimated ${estimatedBackPanelSheets})`} value={backPanelSheets} onChange={setBackPanelSheets} type="number" min={0} placeholder="Automatic estimate" />
                   <Field label="Worktop length (cm)" value={worktopLength} onChange={setWorktopLength} type="number" min={0} />
                   <Field label="Worktop depth (cm)" value={worktopDepth} onChange={setWorktopDepth} type="number" min={0} />
                   <Field label={`Worktop sheets (estimated ${estimatedWorktopSheets})`} value={worktopSheets} onChange={setWorktopSheets} type="number" min={0} placeholder="Automatic estimate" />
                 </div>
                 <p className="mt-3 text-[11px] leading-5 text-black/40">
-                  Worktop sheets are estimated from the entered length and depth with a 10% allowance. You can override the quantity. Back-panel sheets are entered manually.
+                  Worktop sheets are estimated from the entered length and depth with a 10% allowance. You can override the quantity. Back-panel sheets are estimated across all configured cabinet divisions with a 10% allowance; enter a value only to override.
                 </p>
               </section>
 
@@ -1149,6 +1237,7 @@ export default function PricingAndQuotationsPage() {
                 <div className="mt-6 space-y-3 text-sm">
                   <div className="flex justify-between gap-3 text-white/60"><span>Wall area reference</span><span>{totalWallArea.toFixed(2)} m²</span></div>
                   <div className="flex justify-between gap-3 text-white/60"><span>Cabinet units</span><span>{divisionTotals.units}</span></div>
+                  <div className="flex justify-between gap-3 text-white/60"><span>18mm component area</span><span>{total18mmBoardArea.toFixed(2)} m²</span></div>
                   <div className="flex justify-between gap-3 text-white/60"><span>Main project cost</span><span>{money(mainProjectCost)}</span></div>
                   <div className="flex justify-between gap-3 text-white/60"><span>10% markup</span><span>{money(markup)}</span></div>
                   <div className="flex justify-between gap-3 text-white/60"><span>7% discount</span><span>−{money(discount)}</span></div>
