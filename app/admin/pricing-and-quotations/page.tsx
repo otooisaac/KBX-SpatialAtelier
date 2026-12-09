@@ -41,7 +41,7 @@ type Cabinet = {
   height: number;
   depth: number;
   quantity: number;
-  doors: number;
+  woodenDoors: number;
   glassDoors: number;
   drawers: number;
   shelves: number;
@@ -103,7 +103,7 @@ const defaultCabinet = (type: CabinetType): Cabinet => ({
     type === "BC" ? 76 : type === "WC" ? 70 : type === "TC" ? 220 : 60,
   depth: type === "BC" ? 60 : type === "WC" ? 35 : 60,
   quantity: 1,
-  doors: type === "DC" ? 0 : 2,
+  woodenDoors: type === "DC" ? 0 : 2,
   glassDoors: 0,
   drawers: type === "DC" ? 3 : 0,
   shelves: 1,
@@ -376,6 +376,8 @@ export default function PricingAndQuotationsPage() {
   const [labour, setLabour] = useState(0);
   const [transport, setTransport] = useState(0);
   const [otherService, setOtherService] = useState(0);
+  const [additionalLedItemId, setAdditionalLedItemId] = useState("");
+  const [additionalLedLength, setAdditionalLedLength] = useState(0);
   const [markupPercent, setMarkupPercent] = useState(0);
   const [discountPercent, setDiscountPercent] = useState(7);
 
@@ -456,6 +458,15 @@ export default function PricingAndQuotationsPage() {
     [catalogue]
   );
 
+  const ledStripItems = useMemo(
+    () => catalogue.filter((item) => {
+      const name = item.material_name.toLowerCase();
+      return (name.includes("light strip") || name.includes("led strip")) &&
+        !name.includes("case") && !name.includes("profile");
+    }),
+    [catalogue]
+  );
+
   const selectedBoard = (id: string, options: CatalogueItem[]) =>
     options.find((item) => item.id === id) || options[0] || null;
 
@@ -527,10 +538,10 @@ export default function PricingAndQuotationsPage() {
       if (cabinet.type === "BC" || cabinet.type === "DC") {
         add("Cabinet front and rear stretchers", w - 3.6, 10, 2);
       }
-      const woodenDoors = Math.max(0, cabinet.doors - cabinet.glassDoors);
-      if (woodenDoors > 0 && cabinet.type !== "DC") {
-        const doorWidth = w / Math.max(1, cabinet.doors || 1);
-        add(`${cabinet.type} wooden door`, doorWidth - 0.3, h - 0.3, woodenDoors, cabinet.doorColour, doorBoard, thickness, doorItem?.id);
+      const totalDoorCount = cabinet.woodenDoors + cabinet.glassDoors;
+      if (cabinet.woodenDoors > 0 && cabinet.type !== "DC") {
+        const doorWidth = w / Math.max(1, totalDoorCount);
+        add(`${cabinet.type} wooden door`, doorWidth - 0.3, h - 0.3, cabinet.woodenDoors, cabinet.doorColour, doorBoard, thickness, doorItem?.id);
       }
       if (cabinet.drawers > 0) {
         const drawerFrontHeight = Math.max(12, h / cabinet.drawers);
@@ -669,19 +680,26 @@ export default function PricingAndQuotationsPage() {
     const totalDoorHingePacks = allCabinets.reduce((sum, cabinet) => {
       const packsPerDoor = cabinet.type === "TC" ? 2 :
         cabinet.type === "BC" || cabinet.type === "WC" || cabinet.type === "Loft" ? 1 : 0;
-      return sum + cabinet.doors * cabinet.quantity * packsPerDoor;
+      return sum + (cabinet.woodenDoors + cabinet.glassDoors) * cabinet.quantity * packsPerDoor;
     }, 0);
     const woodenDoorCount = allCabinets.reduce(
-      (sum, cabinet) => sum + Math.max(0, cabinet.doors - cabinet.glassDoors) * cabinet.quantity,
+      (sum, cabinet) => sum + cabinet.woodenDoors * cabinet.quantity,
       0
     );
 
-    const hinge = findItem(catalogue, ["hinge"], 50);
+    const hingeItem = catalogue.find((item) => {
+      const name = item.material_name.toLowerCase();
+      return name.includes("hinge") &&
+        !name.includes("supermarket") &&
+        !name.includes("by-fold") &&
+        !name.includes("folding");
+    });
+    const hinge = { item: hingeItem || null, price: Number(hingeItem?.unit_price ?? 50), unit: hingeItem?.unit || "pack" };
     addLine(
       "hinges",
-      "Cabinet door hinges (one pair per standard door; two pairs per TC door)",
+      "Cabinet door hinges (1 pack = 2 physical hinges; BC/WC/Loft 1 pack per door, TC 2 packs per door)",
       totalDoorHingePacks,
-      "pack",
+      "pack of 2 hinges",
       hinge.price,
       "hardware"
     );
@@ -692,7 +710,7 @@ export default function PricingAndQuotationsPage() {
     });
     const pushToOpenPrice = Number(pushToOpenItem?.unit_price ?? 10);
     const pushToOpenDoorCount = allCabinets.reduce(
-      (sum, cabinet) => sum + (cabinet.type === "DC" ? 0 : cabinet.doors * cabinet.quantity),
+      (sum, cabinet) => sum + (cabinet.type === "DC" ? 0 : (cabinet.woodenDoors + cabinet.glassDoors) * cabinet.quantity),
       0
     );
     addLine("push-to-open", "Push-to-open mechanism (per cabinet door; excludes DC drawer fronts)", pushToOpenDoorCount, "piece", pushToOpenPrice, "hardware");
@@ -743,8 +761,8 @@ export default function PricingAndQuotationsPage() {
       const glass = findItem(catalogue, ["glass 40", "40x280", "40 x 280"], 350);
       const glassParts: Panel[] = [];
       for (const cabinet of allCabinets) {
-        if (cabinet.glassDoors <= 0 || cabinet.doors <= 0) continue;
-        const doorWidth = cabinet.width / cabinet.doors;
+        if (cabinet.glassDoors <= 0 || cabinet.woodenDoors + cabinet.glassDoors <= 0) continue;
+        const doorWidth = cabinet.width / (cabinet.woodenDoors + cabinet.glassDoors);
         for (let door = 0; door < cabinet.glassDoors * cabinet.quantity; door++) {
           let remainingWidth = doorWidth;
           while (remainingWidth > 0) {
@@ -792,15 +810,38 @@ export default function PricingAndQuotationsPage() {
         (sum, cabinet) => sum + (cabinet.glassDoors > 0 ? cabinet.quantity : 0),
         0
       );
-      const light = findItem(catalogue, ["light strip", "led strip"], 75);
+      const glassLedItem = catalogue.find((item) => {
+        const name = item.material_name.toLowerCase();
+        return (name.includes("light strip") || name.includes("led strip")) &&
+          !name.includes("case") && !name.includes("profile");
+      });
       addLine(
         "glass-led",
         "LED lighting for glass-fronted cabinets",
         glassCabinetCount,
-        "strip",
-        light.price,
+        glassLedItem?.unit || "strip",
+        Number(glassLedItem?.unit_price ?? 75),
         "hardware"
       );
+    }
+
+    // Optional additional LED strip lighting for locations outside glass cabinets.
+    if (additionalLedLength > 0 && additionalLedItemId) {
+      const selectedLed = ledStripItems.find((item) => item.id === additionalLedItemId);
+      if (selectedLed) {
+        const unitText = `${selectedLed.unit || ""} ${selectedLed.dimensions || ""} ${selectedLed.description || ""}`.toLowerCase();
+        const unitMatch = unitText.match(/(\d+(?:\.\d+)?)\s*(?:m|metre|meter)(?:s|re)?\b/);
+        const unitLength = unitMatch ? Math.max(0.01, Number(unitMatch[1])) : 1;
+        const stripUnits = Math.ceil(additionalLedLength / unitLength);
+        addLine(
+          "additional-led-strip",
+          `Additional LED strip lighting (${additionalLedLength}m required; ${unitLength}m per catalogue unit)`,
+          stripUnits,
+          selectedLed.unit || "unit",
+          Number(selectedLed.unit_price || 0),
+          "hardware"
+        );
+      }
     }
 
     if (glassShelfCount > 0) {
@@ -855,17 +896,12 @@ export default function PricingAndQuotationsPage() {
     const transportTotal = Math.max(0, transport);
     const serviceTotal = Math.max(0, otherService);
 
-    const preMarkup =
-      mainProjectCost +
-      accessoryTotal +
-      labourTotal +
-      transportTotal +
-      serviceTotal;
-
-    const markup = preMarkup * (markupPercent / 100);
-    const beforeDiscount = preMarkup + markup;
+    const projectSubtotal = mainProjectCost + accessoryTotal;
+    const markup = projectSubtotal * (markupPercent / 100);
+    const beforeDiscount = projectSubtotal + markup;
     const discount = beforeDiscount * (discountPercent / 100);
-    const grandTotal = beforeDiscount - discount;
+    const expensesAfterDiscount = labourTotal + transportTotal + serviceTotal;
+    const grandTotal = beforeDiscount - discount + expensesAfterDiscount;
 
     return {
       lines,
@@ -877,7 +913,9 @@ export default function PricingAndQuotationsPage() {
       markup,
       discount,
       grandTotal,
-      preMarkup,
+      projectSubtotal,
+      expensesAfterDiscount,
+      preMarkup: projectSubtotal,
     };
   }, [
     boardGroups,
@@ -887,6 +925,9 @@ export default function PricingAndQuotationsPage() {
     labour,
     transport,
     otherService,
+    additionalLedItemId,
+    additionalLedLength,
+    ledStripItems,
     markupPercent,
     discountPercent,
     isKitchen,
@@ -1011,42 +1052,59 @@ export default function PricingAndQuotationsPage() {
       dimensions: line.dimensions,
     }));
 
-    // Customer PDF groups the internal material and fabrication costs.
+    // Customer PDF separates the project cost, accessories and markup, then
+    // places labour/expenses after the project discount. Glass/worktop already
+    // exist within costing.mainProjectCost and are not duplicated here.
     const customerLines: KBXQuotationLine[] = [
       {
-        id: "customer-materials",
-        description: "Materials, boards, woodwork and fabrication",
+        id: "customer-project",
+        description: "Materials, fabrication and hardware",
         quantity: 1,
         unit: "project",
-        unitPrice:
-          costing.mainProjectCost +
-          costing.labourTotal +
-          costing.transportTotal +
-          costing.serviceTotal +
-          costing.markup,
+        unitPrice: costing.mainProjectCost,
         group: "material",
       },
-      ...quotationLines.filter(
-        (line) => line.group === "accessory"
-      ),
-      ...quotationLines.filter(
-        (line) => line.group === "glass"
-      ),
-      ...quotationLines.filter(
-        (line) => line.group === "glass-profile"
-      ),
-      ...quotationLines.filter(
-        (line) => line.group === "worktop"
-      ),
-    ];
-
-    const customerSubtotal = customerLines.reduce(
-      (sum, line) => sum + line.quantity * line.unitPrice,
-      0
-    );
-
-    const customerDiscount =
-      customerSubtotal * (discountPercent / 100);
+      {
+        id: "customer-accessories",
+        description: "Selected accessories",
+        quantity: 1,
+        unit: "project",
+        unitPrice: costing.accessoryTotal,
+        group: "accessory",
+      },
+      {
+        id: "customer-markup",
+        description: "Project markup",
+        quantity: 1,
+        unit: "project",
+        unitPrice: costing.markup,
+        group: "markup",
+      },
+      {
+        id: "customer-labour",
+        description: "Labour and installation",
+        quantity: 1,
+        unit: "service",
+        unitPrice: costing.labourTotal,
+        group: "service",
+      },
+      {
+        id: "customer-transport",
+        description: "Transport",
+        quantity: 1,
+        unit: "service",
+        unitPrice: costing.transportTotal,
+        group: "service",
+      },
+      {
+        id: "customer-other-services",
+        description: "Other services and expenses",
+        quantity: 1,
+        unit: "service",
+        unitPrice: costing.serviceTotal,
+        group: "service",
+      },
+    ].filter((line) => line.unitPrice > 0);
 
     return {
       quotationNumber,
@@ -1059,14 +1117,9 @@ export default function PricingAndQuotationsPage() {
       projectLocation,
       preparedBy,
       lines: customerLines,
-      mainProjectCost:
-        costing.mainProjectCost +
-        costing.labourTotal +
-        costing.transportTotal +
-        costing.serviceTotal +
-        costing.markup,
+      mainProjectCost: costing.mainProjectCost,
       markup: costing.markup,
-      discount: customerDiscount,
+      discount: costing.discount,
       accessoryTotal: costing.accessoryTotal,
       grandTotal: costing.grandTotal,
       labourTotal: costing.labourTotal,
@@ -1201,45 +1254,32 @@ export default function PricingAndQuotationsPage() {
         ))}
 
         {cabinet.type !== "DC" && (
-          <label>
-            <span className={labelClass()}>Wooden + glass doors</span>
-            <input
-              className={inputClass()}
-              type="number"
-              min="0"
-              value={cabinet.doors}
-              onChange={(event) =>
-                onUpdate({
-                  doors: Math.max(0, numberValue(event.target.value)),
-                  glassDoors: Math.min(
-                    cabinet.glassDoors,
-                    Math.max(0, numberValue(event.target.value))
-                  ),
-                })
-              }
-            />
-          </label>
-        )}
-
-        {cabinet.type !== "DC" && (
-          <label>
-            <span className={labelClass()}>Glass doors</span>
-            <input
-              className={inputClass()}
-              type="number"
-              min="0"
-              max={cabinet.doors}
-              value={cabinet.glassDoors}
-              onChange={(event) =>
-                onUpdate({
-                  glassDoors: Math.min(
-                    cabinet.doors,
-                    Math.max(0, numberValue(event.target.value))
-                  ),
-                })
-              }
-            />
-          </label>
+          <>
+            <label>
+              <span className={labelClass()}>Wooden doors</span>
+              <input
+                className={inputClass()}
+                type="number"
+                min="0"
+                value={cabinet.woodenDoors}
+                onChange={(event) =>
+                  onUpdate({ woodenDoors: Math.max(0, numberValue(event.target.value)) })
+                }
+              />
+            </label>
+            <label>
+              <span className={labelClass()}>Glass doors</span>
+              <input
+                className={inputClass()}
+                type="number"
+                min="0"
+                value={cabinet.glassDoors}
+                onChange={(event) =>
+                  onUpdate({ glassDoors: Math.max(0, numberValue(event.target.value)) })
+                }
+              />
+            </label>
+          </>
         )}
 
         <label>
@@ -1658,7 +1698,7 @@ export default function PricingAndQuotationsPage() {
                               const cabinet = defaultCabinet("BC");
                               cabinet.width = floorRemaining;
                               cabinet.height = wall.height;
-                              cabinet.doors = floorRemaining <= 60 ? 1 : 2;
+                              cabinet.woodenDoors = floorRemaining <= 60 ? 1 : 2;
                               setWalls((current) =>
                                 current.map((item) =>
                                   item.id === wall.id
@@ -2006,6 +2046,49 @@ export default function PricingAndQuotationsPage() {
                 Enter labour, transport, additional services, markup and discount.
               </p>
 
+              <div className="mt-5 rounded-lg border border-gray-200 bg-gray-50 p-4">
+                <h3 className="font-semibold">Additional LED strip lighting</h3>
+                <p className="mt-1 text-xs text-gray-500">
+                  Use this for LED lighting in areas other than glass-fronted cabinets. Glass-cabinet LED is calculated automatically when glass doors are selected.
+                </p>
+                <div className="mt-3 grid gap-3 md:grid-cols-2">
+                  <label>
+                    <span className={labelClass()}>LED strip light from catalogue</span>
+                    <select
+                      className={inputClass()}
+                      value={additionalLedItemId}
+                      onChange={(event) => setAdditionalLedItemId(event.target.value)}
+                    >
+                      <option value="">Select LED strip light</option>
+                      {ledStripItems.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.material_name} — {money(item.unit_price)} / {item.unit}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span className={labelClass()}>Required LED length (metres)</span>
+                    <input
+                      className={inputClass()}
+                      type="number"
+                      min="0"
+                      step="0.1"
+                      value={additionalLedLength}
+                      onChange={(event) => setAdditionalLedLength(Math.max(0, numberValue(event.target.value)))}
+                    />
+                  </label>
+                </div>
+                {additionalLedItemId && (
+                  <p className="mt-2 text-xs text-gray-500">
+                    Selected catalogue price is used. The calculator reads the stock length from the catalogue unit, dimensions or description; if no length is specified, it treats one catalogue unit as one metre.
+                  </p>
+                )}
+                {ledStripItems.length === 0 && (
+                  <p className="mt-2 text-xs text-amber-700">No active LED strip light item was found in the catalogue. Add or activate one in the materials catalogue first.</p>
+                )}
+              </div>
+
               <div className="mt-4 grid gap-4 md:grid-cols-3">
                 <label>
                   <span className={labelClass()}>Labour / installation (GH₵)</span>
@@ -2110,13 +2193,13 @@ export default function PricingAndQuotationsPage() {
               <h2 className="mb-4 font-bold">Cost summary</h2>
               <div className="space-y-3 text-sm">
                 {[
-                  ["Materials, hardware and processing", costing.mainProjectCost],
+                  ["Project materials, hardware and processing", costing.mainProjectCost],
                   ["Accessories", costing.accessoryTotal],
-                  ["Labour", costing.labourTotal],
+                  ["Markup (applied to project subtotal)", costing.markup],
+                  ["Discount (applied before labour and expenses)", -costing.discount],
+                  ["Labour / installation", costing.labourTotal],
                   ["Transport", costing.transportTotal],
-                  ["Other services", costing.serviceTotal],
-                  ["Markup", costing.markup],
-                  ["Discount", -costing.discount],
+                  ["Other services and expenses", costing.serviceTotal],
                 ].map(([label, value]) => (
                   <div key={String(label)} className="flex justify-between gap-4">
                     <span className="text-gray-600">{label}</span>
@@ -2164,28 +2247,13 @@ export default function PricingAndQuotationsPage() {
 
               <div className="mt-5 space-y-3">
                 {[
-                  {
-                    label: "Materials, woodwork and fabrication",
-                    amount:
-                      costing.mainProjectCost +
-                      costing.labourTotal +
-                      costing.transportTotal +
-                      costing.serviceTotal +
-                      costing.markup,
-                  },
-                  { label: "Accessories", amount: costing.accessoryTotal },
-                  {
-                    label: "Glass and glass profiles",
-                    amount: costing.lines
-                      .filter((line) => line.group === "glass" || line.group === "glass-profile")
-                      .reduce((sum, line) => sum + line.quantity * line.unitPrice, 0),
-                  },
-                  {
-                    label: "Stone and worktop",
-                    amount: costing.lines
-                      .filter((line) => line.group === "worktop")
-                      .reduce((sum, line) => sum + line.quantity * line.unitPrice, 0),
-                  },
+                  { label: "Materials, fabrication and hardware", amount: costing.mainProjectCost },
+                  { label: "Selected accessories", amount: costing.accessoryTotal },
+                  { label: "Project markup", amount: costing.markup },
+                  { label: `Discount (${discountPercent}%)`, amount: -costing.discount },
+                  { label: "Labour and installation", amount: costing.labourTotal },
+                  { label: "Transport", amount: costing.transportTotal },
+                  { label: "Other services and expenses", amount: costing.serviceTotal },
                 ].map((row) => (
                   <div
                     key={row.label}
@@ -2195,12 +2263,6 @@ export default function PricingAndQuotationsPage() {
                     <span className="font-semibold">{money(row.amount)}</span>
                   </div>
                 ))}
-                <div className="flex justify-between gap-4 text-sm">
-                  <span className="text-gray-600">
-                    Discount ({discountPercent}%)
-                  </span>
-                  <span className="font-semibold">-{money(costing.discount)}</span>
-                </div>
                 <div className="flex justify-between gap-4 border-t pt-4 text-xl font-bold">
                   <span>Total quotation</span>
                   <span className="text-red-900">{money(costing.grandTotal)}</span>
