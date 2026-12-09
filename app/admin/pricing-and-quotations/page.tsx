@@ -7,6 +7,7 @@ import {
   generateInternalCostingPdf,
   type KBXQuotationData,
   type KBXQuotationLine,
+  type KBXQuotationSpace,
 } from "@/app/lib/kbx-quotation-pdf";
 
 type ProjectType =
@@ -20,64 +21,67 @@ type CabinetType = "BC" | "DC" | "WC" | "TC" | "Loft";
 
 type CatalogueItem = {
   id: string;
-  material_name: string;
-  category: string;
-  item_type: string;
-  thickness: string | null;
-  dimensions: string | null;
-  colour: string | null;
-  unit: string;
-  description: string | null;
-  image_path: string | null;
-  signed_image_url?: string | null;
-  unit_price: number;
-  is_active: boolean;
+  material_name?: string;
+  name?: string;
+  category?: string;
+  thickness?: string | number;
+  dimensions?: string;
+  colour?: string;
+  unit?: string;
+  unit_price?: number | string;
+  price?: number | string;
+  is_active?: boolean;
 };
 
 type Cabinet = {
   id: string;
+  name: string;
   type: CabinetType;
   width: number;
   height: number;
   depth: number;
   quantity: number;
-  woodenDoors: number;
+  doors: number;
   glassDoors: number;
   drawers: number;
   shelves: number;
-  glassShelves: number;
-  doorColour: string;
-  carcassColour: string;
+  materialId: string;
+  doorMaterialId: string;
+  backMaterialId: string;
+  drawerRail: "standard" | "push";
+};
+
+type Space = {
+  id: string;
+  name: string;
+  projectType: ProjectType;
+  wallName: string;
+  cabinets: Cabinet[];
+  accessories: Record<string, number>;
+  notes: string;
+  includeWorktop: boolean;
   carcassMaterialId: string;
   doorMaterialId: string;
   backMaterialId: string;
 };
 
-type Wall = {
-  id: string;
-  name: string;
-  length: number;
-  height: number;
-  cabinets: Cabinet[];
-};
-
 type CostLine = KBXQuotationLine & {
-  category?: string;
+  group: string;
 };
 
-type Panel = {
-  description: string;
-  width: number;
-  height: number;
-  thickness: number;
-  colour: string;
-  material: string;
-  quantity: number;
-  cabinetId: string;
-  catalogueItemId?: string;
+type SpaceCalculation = {
+  space: Space;
+  lines: CostLine[];
+  mainProjectCost: number;
+  accessoryTotal: number;
+  labourTotal: number;
+  transportTotal: number;
+  serviceTotal: number;
+  markup: number;
+  discount: number;
+  subtotal: number;
+  grandTotal: number;
 };
-
-const CATALOGUE_API = "/api/admin/cabinetry-materials";
 
 const uid = () =>
   typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -85,286 +89,603 @@ const uid = () =>
     : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 const money = (value: number) =>
-  `GH₵ ${value.toLocaleString("en-GH", {
+  `GH₵ ${Number(value || 0).toLocaleString("en-GH", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
 
-const numberValue = (value: string | number, fallback = 0) => {
+const numberValue = (value: string | number | undefined, fallback = 0) => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
 };
 
-const defaultCabinet = (type: CabinetType): Cabinet => ({
+const itemName = (item: CatalogueItem) =>
+  item.material_name || item.name || "Unnamed material";
+
+const itemPrice = (item: CatalogueItem) =>
+  numberValue(item.unit_price ?? item.price);
+
+const defaultCabinet = (
+  type: CabinetType = "BC",
+  space?: Space
+): Cabinet => ({
   id: uid(),
+  name: `${type} Cabinet`,
   type,
-  width: type === "BC" ? 60 : type === "DC" ? 60 : 60,
-  height:
-    type === "BC" ? 76 : type === "WC" ? 70 : type === "TC" ? 220 : 60,
-  depth: type === "BC" ? 60 : type === "WC" ? 35 : 60,
+  width: 600,
+  height: type === "BC" || type === "DC" ? 850 : 720,
+  depth: type === "BC" || type === "DC" ? 600 : 350,
   quantity: 1,
-  woodenDoors: type === "DC" ? 0 : 2,
+  doors: type === "DC" ? 0 : 2,
   glassDoors: 0,
   drawers: type === "DC" ? 3 : 0,
   shelves: 1,
-  glassShelves: 0,
-  doorColour: "White",
-  carcassColour: "White",
+  materialId: space?.carcassMaterialId || "",
+  doorMaterialId: space?.doorMaterialId || "",
+  backMaterialId: space?.backMaterialId || "",
+  drawerRail: "standard",
+});
+
+const defaultSpace = (name = "Kitchen"): Space => ({
+  id: uid(),
+  name,
+  projectType: "Kitchen",
+  wallName: "Wall 1",
+  cabinets: [defaultCabinet("BC")],
+  accessories: {},
+  notes: "",
+  includeWorktop: true,
   carcassMaterialId: "",
   doorMaterialId: "",
   backMaterialId: "",
 });
 
-const defaultWall = (name: string): Wall => ({
+const parseBoardDimensions = (dimensions?: string) => {
+  if (!dimensions) return { width: 244, height: 122 };
+  const normalized = dimensions.toLowerCase().replace(/×/g, "x");
+  const feetMatch = normalized.match(/([\d.]+)\s*(?:ft|feet)?\s*x\s*([\d.]+)\s*(?:ft|feet)?/);
+  if (feetMatch) {
+    const a = Number(feetMatch[1]);
+    const b = Number(feetMatch[2]);
+    if (a <= 10 && b <= 10) return { width: a * 30.48, height: b * 30.48 };
+    return { width: a, height: b };
+  }
+  const cmMatch = normalized.match(/([\d.]+)\s*cm\s*x\s*([\d.]+)\s*cm/);
+  if (cmMatch) return { width: Number(cmMatch[1]), height: Number(cmMatch[2]) };
+  return { width: 244, height: 122 };
+};
+
+const makeLine = (
+  description: string,
+  quantity: number,
+  unit: string,
+  unitPrice: number,
+  group: string,
+  dimensions?: string
+): CostLine => ({
   id: uid(),
-  name,
-  length: 300,
-  height: 240,
-  cabinets: [defaultCabinet("BC")],
+  description,
+  quantity,
+  unit,
+  unitPrice,
+  group,
+  dimensions,
 });
 
-function findItem(
+const findCatalogueItem = (
   catalogue: CatalogueItem[],
-  terms: string[],
-  fallbackPrice = 0
-) {
-  const item = catalogue.find((entry) => {
-    const name = entry.material_name.toLowerCase();
-    return terms.some((term) => name.includes(term.toLowerCase()));
+  terms: string[]
+) =>
+  catalogue.find((item) => {
+    const name = itemName(item).toLowerCase();
+    return terms.every((term) => name.includes(term.toLowerCase()));
   });
 
-  return item
-    ? { item, price: Number(item.unit_price || 0), unit: item.unit }
-    : { item: null, price: fallbackPrice, unit: "unit" };
-}
+const getBoardItem = (
+  catalogue: CatalogueItem[],
+  id: string,
+  fallbackTerms: string[]
+) =>
+  catalogue.find((item) => item.id === id) ||
+  findCatalogueItem(catalogue, fallbackTerms);
 
-function feetToCm(value: number) {
-  return value * 30.48;
-}
-
-function parseBoardSize(dimensions: string | null | undefined) {
-  const text = String(dimensions || "").toLowerCase();
-
-  const metric = text.match(/(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*cm/);
-  if (metric) {
-    return {
-      width: Number(metric[1]),
-      height: Number(metric[2]),
-    };
+function calculateSpace(
+  space: Space,
+  catalogue: CatalogueItem[],
+  settings: {
+    labour: number;
+    transport: number;
+    otherService: number;
+    markupPercent: number;
+    discountPercent: number;
+    includeStone: boolean;
+    additionalLedLength: number;
+    ledItemId: string;
   }
-
-  const feet = text.match(/(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*ft/);
-  if (feet) {
-    return {
-      width: feetToCm(Number(feet[1])),
-      height: feetToCm(Number(feet[2])),
-    };
-  }
-
-  const defaultBoard = text.match(/(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)/);
-  if (defaultBoard) {
-    const a = Number(defaultBoard[1]);
-    const b = Number(defaultBoard[2]);
-
-    if (a > 100 || b > 100) {
-      return { width: a, height: b };
-    }
-  }
-
-  return { width: feetToCm(4), height: feetToCm(8) };
-}
-
-function makePanel(
-  description: string,
-  width: number,
-  height: number,
-  thickness: number,
-  colour: string,
-  material: string,
-  quantity: number,
-  cabinetId: string
-): Panel | null {
-  if (width <= 0 || height <= 0 || quantity <= 0) return null;
-
-  return {
-    description,
-    width,
-    height,
-    thickness,
-    colour,
-    material,
-    quantity,
-    cabinetId,
-  };
-}
-
-/**
- * Guillotine-style rectangular sheet packing.
- * This is a practical first-fit heuristic, not a globally optimal
- * industrial cutting optimiser. Parts are allowed to rotate.
- */
-function packPanels(
-  panels: Panel[],
-  sheetWidth: number,
-  sheetHeight: number
-) {
-  type FreeRect = { x: number; y: number; width: number; height: number };
-  type Sheet = { free: FreeRect[]; used: number };
-
-  const expanded: Panel[] = [];
-
-  for (const panel of panels) {
-    for (let i = 0; i < panel.quantity; i++) {
-      expanded.push({ ...panel, quantity: 1 });
-    }
-  }
-
-  expanded.sort(
-    (a, b) =>
-      b.width * b.height - a.width * a.height
+): SpaceCalculation {
+  const lines: CostLine[] = [];
+  const activeCabinets = space.cabinets.filter(
+    (cabinet) => cabinet.width > 0 && cabinet.quantity > 0
   );
 
-  const sheets: Sheet[] = [];
-  const placed: Array<{
-    panel: Panel;
-    sheet: number;
-    rotated: boolean;
-  }> = [];
+  const carcassItem = getBoardItem(
+    catalogue,
+    space.carcassMaterialId,
+    ["chipboard", "18mm"]
+  );
+  const doorItem = getBoardItem(
+    catalogue,
+    space.doorMaterialId,
+    ["laminated", "18mm"]
+  );
+  const backItem = getBoardItem(
+    catalogue,
+    space.backMaterialId,
+    ["back", "4mm"]
+  );
 
-  for (const panel of expanded) {
-    let best:
-      | {
-          sheetIndex: number;
-          rectIndex: number;
-          rotated: boolean;
-          score: number;
-        }
-      | undefined;
+  const boardTotals = new Map<
+    string,
+    { item: CatalogueItem; area: number; description: string }
+  >();
 
-    for (let s = 0; s < sheets.length; s++) {
-      for (let r = 0; r < sheets[s].free.length; r++) {
-        const rect = sheets[s].free[r];
+  const addBoardArea = (
+    item: CatalogueItem | undefined,
+    area: number,
+    description: string
+  ) => {
+    if (!item || area <= 0) return;
+    const current = boardTotals.get(item.id) || {
+      item,
+      area: 0,
+      description,
+    };
+    current.area += area;
+    boardTotals.set(item.id, current);
+  };
 
-        const orientations = [
-          { width: panel.width, height: panel.height, rotated: false },
-          { width: panel.height, height: panel.width, rotated: true },
-        ];
+  let totalDoorCount = 0;
+  let totalGlassDoorCount = 0;
+  let totalDrawerCount = 0;
+  let baseCabinetWidth = 0;
+  let dcDrawerWidth = 0;
+  let tcWidth = 0;
+  let totalGlassArea = 0;
+  let totalShelfGlassArea = 0;
+  let totalCabinetLength = 0;
+  let totalDoorHinges = 0;
+  let totalDrawerPairs = 0;
+  let totalShelfPins = 0;
+  let totalLegSets = 0;
+  let totalPushMechanisms = 0;
+  let hasGlassCabinet = false;
 
-        for (const orientation of orientations) {
-          if (
-            orientation.width <= rect.width &&
-            orientation.height <= rect.height
-          ) {
-            const score =
-              rect.width * rect.height -
-              orientation.width * orientation.height;
+  activeCabinets.forEach((cabinet) => {
+    const quantity = Math.max(1, cabinet.quantity);
+    const width = cabinet.width / 10;
+    const height = cabinet.height / 10;
+    const depth = cabinet.depth / 10;
 
-            if (!best || score < best.score) {
-              best = {
-                sheetIndex: s,
-                rectIndex: r,
-                rotated: orientation.rotated,
-                score,
-              };
-            }
-          }
-        }
-      }
+    const carcass = getBoardItem(
+      catalogue,
+      cabinet.materialId || space.carcassMaterialId,
+      ["chipboard", "18mm"]
+    );
+    const doors = getBoardItem(
+      catalogue,
+      cabinet.doorMaterialId || space.doorMaterialId,
+      ["laminated", "18mm"]
+    );
+    const back = getBoardItem(
+      catalogue,
+      cabinet.backMaterialId || space.backMaterialId,
+      ["back", "4mm"]
+    );
+
+    const sideArea = 2 * height * depth;
+    const topBottomArea = 2 * width * depth;
+    const shelfArea = Math.max(0, cabinet.shelves) * width * depth;
+    const doorArea =
+      Math.max(0, cabinet.doors) * (width / Math.max(1, cabinet.doors)) * height;
+    const drawerFrontArea =
+      Math.max(0, cabinet.drawers) * (width / Math.max(1, cabinet.drawers)) * 0.22;
+
+    addBoardArea(
+      carcass,
+      (sideArea + topBottomArea + shelfArea) * quantity,
+      "18mm carcass boards"
+    );
+    addBoardArea(
+      doors,
+      (doorArea + drawerFrontArea) * quantity,
+      "18mm doors and drawer fronts"
+    );
+    addBoardArea(
+      back,
+      width * height * quantity,
+      "4mm back panels"
+    );
+
+    const woodenDoors = Math.max(0, cabinet.doors);
+    const glassDoors = Math.max(0, cabinet.glassDoors);
+    const doorCount = (woodenDoors + glassDoors) * quantity;
+
+    totalDoorCount += doorCount;
+    totalGlassDoorCount += glassDoors * quantity;
+    totalDrawerCount += cabinet.drawers * quantity;
+    totalCabinetLength += cabinet.width * quantity;
+
+    if (["BC", "DC"].includes(cabinet.type)) {
+      baseCabinetWidth += cabinet.width * quantity;
+    }
+    if (cabinet.type === "DC") {
+      dcDrawerWidth += cabinet.width * quantity;
+    }
+    if (cabinet.type === "TC") {
+      tcWidth += cabinet.width * quantity;
     }
 
-    if (!best) {
-      sheets.push({
-        free: [{ x: 0, y: 0, width: sheetWidth, height: sheetHeight }],
-        used: 0,
-      });
-
-      const s = sheets.length - 1;
-      const rect = sheets[s].free[0];
-
-      const normalFits =
-        panel.width <= rect.width && panel.height <= rect.height;
-      const rotatedFits =
-        panel.height <= rect.width && panel.width <= rect.height;
-
-      if (!normalFits && !rotatedFits) {
-        placed.push({ panel, sheet: -1, rotated: false });
-        continue;
-      }
-
-      best = {
-        sheetIndex: s,
-        rectIndex: 0,
-        rotated: !normalFits && rotatedFits,
-        score: 0,
-      };
+    if (cabinet.type === "BC" || cabinet.type === "DC") {
+      totalLegSets += Math.ceil((quantity * 4) / 4);
     }
 
-    const sheet = sheets[best.sheetIndex];
-    const rect = sheet.free.splice(best.rectIndex, 1)[0];
-
-    const width = best.rotated ? panel.height : panel.width;
-    const height = best.rotated ? panel.width : panel.height;
-
-    const rightWidth = rect.width - width;
-    const bottomHeight = rect.height - height;
-
-    if (rightWidth > 0) {
-      sheet.free.push({
-        x: rect.x + width,
-        y: rect.y,
-        width: rightWidth,
-        height,
-      });
+    if (cabinet.type === "DC") {
+      totalDrawerPairs += cabinet.drawers * quantity;
     }
 
-    if (bottomHeight > 0) {
-      sheet.free.push({
-        x: rect.x,
-        y: rect.y + height,
-        width: rect.width,
-        height: bottomHeight,
-      });
+    totalShelfPins += cabinet.shelves * 4 * quantity;
+    totalPushMechanisms += woodenDoors * quantity;
+
+    if (glassDoors > 0) {
+      hasGlassCabinet = true;
+      totalGlassArea +=
+        (glassDoors * (width / Math.max(1, glassDoors)) * height) / 10000 *
+        quantity;
     }
 
-    sheet.used += width * height;
+    if (cabinet.type === "BC" || cabinet.type === "WC" || cabinet.type === "Loft") {
+      totalDoorHinges += woodenDoors * quantity;
+      totalDoorHinges += glassDoors * quantity;
+    } else if (cabinet.type === "TC") {
+      totalDoorHinges += woodenDoors * quantity * 2;
+      totalDoorHinges += glassDoors * quantity * 2;
+    }
+  });
 
-    placed.push({
-      panel,
-      sheet: best.sheetIndex,
-      rotated: best.rotated,
-    });
+  // Board sheets are calculated from the selected board dimensions.
+  let boardTotal = 0;
+  boardTotals.forEach(({ item, area, description }) => {
+    const dimensions = parseBoardDimensions(item.dimensions);
+    const sheetArea = (dimensions.width * dimensions.height) / 10000;
+    const sheets = sheetArea > 0 ? Math.ceil((area * 1.15) / sheetArea) : 0;
+    const total = sheets * itemPrice(item);
+    boardTotal += total;
+    lines.push(
+      makeLine(
+        `${description} – ${itemName(item)}`,
+        sheets,
+        "sheet(s)",
+        itemPrice(item),
+        "materials",
+        `${dimensions.width} × ${dimensions.height} cm`
+      )
+    );
+  });
+
+  const cuttingRate = 20;
+  const groovingRate = 10;
+  const edgingRate = 8;
+
+  const totalSheets = lines
+    .filter((line) => line.group === "materials")
+    .reduce((sum, line) => sum + line.quantity, 0);
+
+  if (totalSheets > 0) {
+    lines.push(
+      makeLine("Board cutting", totalSheets, "board(s)", cuttingRate, "processing")
+    );
+    lines.push(
+      makeLine("Board grooving", totalSheets, "board(s)", groovingRate, "processing")
+    );
   }
 
+  const estimatedEdgingMetres = activeCabinets.reduce(
+    (sum, cabinet) =>
+      sum +
+      ((cabinet.width + cabinet.height) / 10) *
+        Math.max(1, cabinet.doors + cabinet.drawers) *
+        cabinet.quantity,
+    0
+  );
+
+  if (estimatedEdgingMetres > 0) {
+    lines.push(
+      makeLine(
+        "PVC edge banding (estimated)",
+        Math.ceil(estimatedEdgingMetres),
+        "metre(s)",
+        edgingRate,
+        "processing"
+      )
+    );
+  }
+
+  const hingeItem = findCatalogueItem(catalogue, ["hinge"]);
+  if (totalDoorHinges > 0) {
+    lines.push(
+      makeLine(
+        "Cabinet door hinge packs (2 physical hinges per pack)",
+        totalDoorHinges,
+        "pack(s)",
+        50,
+        "hardware"
+      )
+    );
+  }
+
+  const drawerRailTotal = findCatalogueItem(catalogue, ["drawer rail"]);
+  const railPrice =
+    drawerRailTotal && itemPrice(drawerRailTotal) > 0
+      ? itemPrice(drawerRailTotal)
+      : 230;
+
+  if (totalDrawerPairs > 0) {
+    lines.push(
+      makeLine(
+        "Undermount drawer rail pairs",
+        totalDrawerPairs,
+        "pair(s)",
+        railPrice,
+        "hardware"
+      )
+    );
+  }
+
+  const pushRailCount = activeCabinets
+    .filter((cabinet) => cabinet.drawerRail === "push")
+    .reduce((sum, cabinet) => sum + cabinet.drawers * cabinet.quantity, 0);
+
+  if (pushRailCount > 0) {
+    lines.push(
+      makeLine(
+        "Push-to-open drawer rail pairs",
+        pushRailCount,
+        "pair(s)",
+        60,
+        "hardware"
+      )
+    );
+  }
+
+  if (totalShelfPins > 0) {
+    lines.push(
+      makeLine("Shelf support pins", totalShelfPins, "piece(s)", 1, "hardware")
+    );
+  }
+
+  if (totalLegSets > 0) {
+    lines.push(
+      makeLine("Adjustable cabinet legs (sets of 4)", totalLegSets, "set(s)", 50, "hardware")
+    );
+  }
+
+  if (totalPushMechanisms > 0) {
+    lines.push(
+      makeLine(
+        "Push-to-open door mechanisms",
+        totalPushMechanisms,
+        "piece(s)",
+        10,
+        "hardware"
+      )
+    );
+  }
+
+  // Profiles and plinths are calculated in 3m lengths.
+  const lProfileLength = baseCabinetWidth;
+  const uProfileLength = dcDrawerWidth;
+  const skirtingLength = totalCabinetLength;
+
+  if (lProfileLength > 0) {
+    lines.push(
+      makeLine(
+        "L profile",
+        Math.ceil(lProfileLength / 300),
+        "3m length(s)",
+        170,
+        "hardware"
+      )
+    );
+  }
+
+  if (uProfileLength > 0) {
+    lines.push(
+      makeLine(
+        "U profile for drawer fronts",
+        Math.ceil(uProfileLength / 300),
+        "3m length(s)",
+        250,
+        "hardware"
+      )
+    );
+  }
+
+  if (skirtingLength > 0) {
+    lines.push(
+      makeLine(
+        "Cabinet skirting",
+        Math.ceil(skirtingLength / 300),
+        "3m length(s)",
+        120,
+        "hardware"
+      )
+    );
+  }
+
+  if (totalGlassDoorCount > 0) {
+    const glassItem =
+      findCatalogueItem(catalogue, ["glass", "40"]) ||
+      findCatalogueItem(catalogue, ["glass"]);
+    const glassPrice = glassItem ? itemPrice(glassItem) : 350;
+    const glassSheets = Math.ceil(totalGlassArea / (0.4 * 2.4));
+
+    lines.push(
+      makeLine(
+        "Glass for cabinet doors (40 × 240cm sheets)",
+        glassSheets,
+        "sheet(s)",
+        glassPrice,
+        "glass",
+        "40 × 240 cm"
+      )
+    );
+
+    const profileItem =
+      findCatalogueItem(catalogue, ["aluminium", "profile"]);
+    const profilePrice = profileItem
+      ? itemPrice(profileItem)
+      : 260;
+
+    lines.push(
+      makeLine(
+        "Aluminium glass-door profile",
+        Math.ceil((totalGlassDoorCount * 2.4) / 3),
+        "3m length(s)",
+        profilePrice,
+        "glass"
+      )
+    );
+  }
+
+  if (hasGlassCabinet) {
+    const ledItem =
+      catalogue.find((item) => item.id === settings.ledItemId) ||
+      findCatalogueItem(catalogue, ["led"]);
+    if (ledItem) {
+      lines.push(
+        makeLine(
+          `LED lighting – ${itemName(ledItem)}`,
+          1,
+          ledItem.unit || "item",
+          itemPrice(ledItem),
+          "hardware"
+        )
+      );
+    }
+  }
+
+  if (settings.additionalLedLength > 0) {
+    const ledItem =
+      catalogue.find((item) => item.id === settings.ledItemId) ||
+      findCatalogueItem(catalogue, ["led"]);
+    if (ledItem) {
+      lines.push(
+        makeLine(
+          `Additional LED lighting – ${itemName(ledItem)}`,
+          settings.additionalLedLength,
+          "metre(s)",
+          itemPrice(ledItem),
+          "hardware"
+        )
+      );
+    }
+  }
+
+  // Kitchen worktop: 180 × 280cm sheet, cut into three 60cm-deep strips.
+  if (space.projectType === "Kitchen" && space.includeWorktop && settings.includeStone) {
+    const stoneItem =
+      findCatalogueItem(catalogue, ["stone"]) ||
+      findCatalogueItem(catalogue, ["worktop"]);
+    const stonePrice = stoneItem ? itemPrice(stoneItem) : 3500;
+    const worktopWidth = baseCabinetWidth;
+    const sheetCoverage = 840;
+    const stoneSheets = worktopWidth > 0
+      ? Math.ceil(worktopWidth / sheetCoverage)
+      : 0;
+
+    if (stoneSheets > 0) {
+      lines.push(
+        makeLine(
+          "Stone worktop (180 × 280cm sheet)",
+          stoneSheets,
+          "sheet(s)",
+          stonePrice,
+          "worktop",
+          "Approx. 180 × 280 cm; 60cm strips"
+        )
+      );
+    }
+  }
+
+  // Catalogue-selected accessories. No accessory is added unless selected.
+  Object.entries(space.accessories).forEach(([itemId, quantity]) => {
+    if (quantity <= 0) return;
+    const item = catalogue.find((entry) => entry.id === itemId);
+    if (!item) return;
+    lines.push(
+      makeLine(
+        itemName(item),
+        quantity,
+        item.unit || "piece(s)",
+        itemPrice(item),
+        "accessory"
+      )
+    );
+  });
+
+  const mainProjectCost = lines
+    .filter((line) => line.group !== "accessory")
+    .reduce((sum, line) => sum + line.quantity * line.unitPrice, 0);
+
+  const accessoryTotal = lines
+    .filter((line) => line.group === "accessory")
+    .reduce((sum, line) => sum + line.quantity * line.unitPrice, 0);
+
+  const labourTotal = settings.labour;
+  const transportTotal = settings.transport;
+  const serviceTotal = settings.otherService;
+  const baseTotal =
+    mainProjectCost +
+    accessoryTotal +
+    labourTotal +
+    transportTotal +
+    serviceTotal;
+
+  const markup = baseTotal * (settings.markupPercent / 100);
+  const discount = (baseTotal + markup) * (settings.discountPercent / 100);
+  const subtotal = baseTotal + markup;
+  const grandTotal = Math.max(0, subtotal - discount);
+
   return {
-    sheets: sheets.length,
-    placed,
-    unplaced: placed.filter((item) => item.sheet === -1),
-    usedArea: sheets.reduce((sum, sheet) => sum + sheet.used, 0),
-    sheetArea: sheetWidth * sheetHeight,
+    space,
+    lines,
+    mainProjectCost,
+    accessoryTotal,
+    labourTotal,
+    transportTotal,
+    serviceTotal,
+    markup,
+    discount,
+    subtotal,
+    grandTotal,
   };
 }
 
-function inputClass() {
-  return "w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-red-800 focus:ring-1 focus:ring-red-800";
-}
-
-function labelClass() {
-  return "mb-1 block text-xs font-semibold uppercase tracking-wide text-gray-500";
-}
+const inputClass =
+  "w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 outline-none focus:border-red-800";
+const labelClass =
+  "mb-1 block text-xs font-semibold uppercase tracking-wide text-neutral-600";
 
 export default function PricingAndQuotationsPage() {
-  const [projectType, setProjectType] = useState<ProjectType>("Kitchen");
   const [catalogue, setCatalogue] = useState<CatalogueItem[]>([]);
   const [catalogueLoading, setCatalogueLoading] = useState(true);
   const [catalogueError, setCatalogueError] = useState("");
 
-  const [walls, setWalls] = useState<Wall[]>([defaultWall("Wall 1")]);
-  const [island, setIsland] = useState(false);
-  const [islandCabinets, setIslandCabinets] = useState<Cabinet[]>([]);
-
-  const [selectedAccessories, setSelectedAccessories] = useState<
-    Array<{ id: string; quantity: number }>
-  >([]);
+  const [spaces, setSpaces] = useState<Space[]>([defaultSpace()]);
+  const [activeSpaceId, setActiveSpaceId] = useState("");
+  const [activeTab, setActiveTab] = useState<
+    "project" | "layout" | "materials" | "costing" | "quotation"
+  >("project");
 
   const [clientName, setClientName] = useState("");
   const [clientPhone, setClientPhone] = useState("");
@@ -373,790 +694,285 @@ export default function PricingAndQuotationsPage() {
   const [projectLocation, setProjectLocation] = useState("");
   const [preparedBy, setPreparedBy] = useState("KBX Spatial Atelier");
 
-  const [labour, setLabour] = useState(0);
-  const [transport, setTransport] = useState(0);
-  const [otherService, setOtherService] = useState(0);
-  const [additionalLedItemId, setAdditionalLedItemId] = useState("");
-  const [additionalLedLength, setAdditionalLedLength] = useState(0);
-  const [markupPercent, setMarkupPercent] = useState(0);
-  const [discountPercent, setDiscountPercent] = useState(7);
-
   const [quotationNumber, setQuotationNumber] = useState(
     `KBX-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`
   );
-  const [notes, setNotes] = useState("");
+  const [issueDate, setIssueDate] = useState(
+    new Date().toISOString().slice(0, 10)
+  );
   const [commencement, setCommencement] = useState("");
   const [duration, setDuration] = useState("");
+  const [notes, setNotes] = useState("");
 
-  const [activeTab, setActiveTab] = useState<
-    "project" | "layout" | "construction" | "materials" | "costing" | "quotation"
-  >("project");
+  const [labour, setLabour] = useState(0);
+  const [transport, setTransport] = useState(0);
+  const [otherService, setOtherService] = useState(0);
+  const [markupPercent, setMarkupPercent] = useState(0);
+  const [discountPercent, setDiscountPercent] = useState(0);
+  const [includeStone, setIncludeStone] = useState(true);
+  const [additionalLedLength, setAdditionalLedLength] = useState(0);
+  const [ledItemId, setLedItemId] = useState("");
 
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
-  const loadCatalogue = useCallback(async () => {
-    setCatalogueLoading(true);
-    setCatalogueError("");
-
-    try {
-      const response = await fetch(CATALOGUE_API, {
-        method: "GET",
-        cache: "no-store",
-      });
-
-      const result = await response.json();
-
-      if (!response.ok || !result.success) {
-        throw new Error(result.error || "Could not load catalogue.");
-      }
-
-      setCatalogue(
-        (result.materials || []).filter(
-          (item: CatalogueItem) => item.is_active
-        )
-      );
-    } catch (error) {
-      setCatalogueError(
-        error instanceof Error ? error.message : "Catalogue loading failed."
-      );
-    } finally {
-      setCatalogueLoading(false);
-    }
-  }, []);
+  const activeSpace =
+    spaces.find((space) => space.id === activeSpaceId) || spaces[0];
 
   useEffect(() => {
-    void loadCatalogue();
-  }, [loadCatalogue]);
+    if (!activeSpaceId && spaces[0]) setActiveSpaceId(spaces[0].id);
+  }, [activeSpaceId, spaces]);
 
-  const isKitchen = projectType === "Kitchen";
-  const isWardrobe = projectType === "Wardrobe";
-  const isTV = projectType === "TV Unit";
-  const isBed = projectType === "Bed";
+  useEffect(() => {
+    let mounted = true;
 
-  const allCabinets = useMemo(() => {
-    const wallCabinets = walls.flatMap((wall) => wall.cabinets);
-    return island ? [...wallCabinets, ...islandCabinets] : wallCabinets;
-  }, [walls, island, islandCabinets]);
+    const loadCatalogue = async () => {
+      setCatalogueLoading(true);
+      setCatalogueError("");
 
-  const boardMaterials18 = useMemo(
-    () => catalogue.filter((item) => {
-      const name = item.material_name.toLowerCase();
-      const thickness = String(item.thickness || "").toLowerCase();
-      return (name.includes("chipboard") || name.includes("laminated board")) &&
-        (thickness.includes("18") || name.includes("18mm"));
-    }),
-    [catalogue]
-  );
-  const backMaterials4 = useMemo(
-    () => catalogue.filter((item) => {
-      const name = item.material_name.toLowerCase();
-      const thickness = String(item.thickness || "").toLowerCase();
-      return (name.includes("back panel") || name.includes("4mm")) &&
-        (thickness.includes("4") || name.includes("4mm"));
-    }),
-    [catalogue]
-  );
+      try {
+        const response = await fetch("/api/admin/cabinetry-materials", {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        });
 
-  const ledStripItems = useMemo(
-    () => catalogue.filter((item) => {
-      const name = item.material_name.toLowerCase();
-      return (name.includes("light strip") || name.includes("led strip")) &&
-        !name.includes("case") && !name.includes("profile");
-    }),
-    [catalogue]
-  );
+        const result = await response.json();
 
-  const selectedBoard = (id: string, options: CatalogueItem[]) =>
-    options.find((item) => item.id === id) || options[0] || null;
-
-  const layoutWarnings = useMemo(() => {
-    return walls.map((wall) => {
-      const floorUsed = wall.cabinets
-        .filter((cabinet) => cabinet.type === "BC" || cabinet.type === "DC" || cabinet.type === "TC")
-        .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
-      const tallWidth = wall.cabinets
-        .filter((cabinet) => cabinet.type === "TC")
-        .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
-      const upperUsed = wall.cabinets
-        .filter((cabinet) => cabinet.type === "WC" || cabinet.type === "Loft")
-        .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
-      const upperAllocation = Math.max(0, wall.length - tallWidth);
-      return {
-        wallId: wall.id,
-        name: wall.name,
-        floorUsed,
-        floorRemaining: wall.length - floorUsed,
-        upperUsed,
-        upperAllocation,
-        upperRemaining: upperAllocation - upperUsed,
-        valid: floorUsed <= wall.length && upperUsed <= upperAllocation,
-      };
-    });
-  }, [walls]);
-
-  const panels = useMemo(() => {
-    const result: Panel[] = [];
-    for (const cabinet of allCabinets) {
-      const quantity = Math.max(1, cabinet.quantity);
-      const w = cabinet.width;
-      const h = cabinet.height;
-      const d = cabinet.depth;
-      const carcassItem = selectedBoard(cabinet.carcassMaterialId, boardMaterials18);
-      const doorItem = selectedBoard(cabinet.doorMaterialId, boardMaterials18);
-      const backItem = selectedBoard(cabinet.backMaterialId, backMaterials4);
-      const carcass = carcassItem?.material_name || "Unselected 18mm board";
-      const doorBoard = doorItem?.material_name || "Unselected 18mm door board";
-      const backMaterial = backItem?.material_name || "Unselected 4mm back panel";
-      const thickness = 1.8;
-
-      const add = (
-        description: string,
-        width: number,
-        height: number,
-        count: number,
-        colour = cabinet.carcassColour,
-        material = carcass,
-        panelThickness = thickness,
-        catalogueItemId = carcassItem?.id
-      ) => {
-        const panel = makePanel(description, width, height, panelThickness, colour, material, count * quantity, cabinet.id);
-        if (panel) {
-          panel.catalogueItemId = catalogueItemId;
-          result.push(panel);
+        if (!response.ok) {
+          throw new Error(result.error || "Unable to load material catalogue.");
         }
-      };
 
-      add(`${cabinet.type} side panel`, d, h, 2);
-      if (cabinet.type === "BC" || cabinet.type === "DC") {
-        add(`${cabinet.type} bottom panel`, w - 3.6, d, 1);
-      } else {
-        add(`${cabinet.type} top panel`, w - 3.6, d, 1);
-      }
-      if (cabinet.shelves > 0) add(`${cabinet.type} shelf`, w - 3.6, d - 2, cabinet.shelves);
-      add(`${cabinet.type} back panel`, w, h, 1, cabinet.carcassColour, backMaterial, 0.4, backItem?.id);
-      if (cabinet.type === "BC" || cabinet.type === "DC") {
-        add("Cabinet front and rear stretchers", w - 3.6, 10, 2);
-      }
-      const totalDoorCount = cabinet.woodenDoors + cabinet.glassDoors;
-      if (cabinet.woodenDoors > 0 && cabinet.type !== "DC") {
-        const doorWidth = w / Math.max(1, totalDoorCount);
-        add(`${cabinet.type} wooden door`, doorWidth - 0.3, h - 0.3, cabinet.woodenDoors, cabinet.doorColour, doorBoard, thickness, doorItem?.id);
-      }
-      if (cabinet.drawers > 0) {
-        const drawerFrontHeight = Math.max(12, h / cabinet.drawers);
-        add("Drawer front", w - 0.3, drawerFrontHeight - 0.3, cabinet.drawers, cabinet.doorColour, doorBoard, thickness, doorItem?.id);
-        add("Drawer box sides", Math.max(10, d - 10), 12, cabinet.drawers * 2);
-        add("Drawer box front and back", w - 10, 12, cabinet.drawers * 2);
-        add("Drawer bottom panel", w - 10, Math.max(10, d - 10), cabinet.drawers, cabinet.carcassColour, backMaterial, 0.4, backItem?.id);
-      }
-    }
-    return result;
-  }, [allCabinets, boardMaterials18, backMaterials4, catalogue]);
+        const rows = Array.isArray(result)
+          ? result
+          : result.materials || result.data || result.items || [];
 
-  const boardGroups = useMemo(() => {
-    const groups = new Map<string, Panel[]>();
-    for (const panel of panels) {
-      const key = `${panel.catalogueItemId || "missing"}|${panel.material}|${panel.colour}|${panel.thickness}`;
-      const current = groups.get(key) || [];
-      current.push(panel);
-      groups.set(key, current);
-    }
-    return Array.from(groups.entries()).map(([key, groupPanels]) => {
-      const [catalogueItemId, material, colour, thickness] = key.split("|");
-      const catalogueItem = catalogue.find((item) => item.id === catalogueItemId) || null;
-      const boardSize = parseBoardSize(catalogueItem?.dimensions);
-      const packing = packPanels(groupPanels, boardSize.width, boardSize.height);
-      return {
-        key, material, colour, thickness, panels: groupPanels, boardSize, packing,
-        price: Number(catalogueItem?.unit_price || 0), catalogueItem,
-      };
-    });
-  }, [panels, catalogue]);
-
-  const costing = useMemo(() => {
-    const lines: CostLine[] = [];
-
-    const addLine = (
-      id: string,
-      description: string,
-      quantity: number,
-      unit: string,
-      unitPrice: number,
-      group: string,
-      dimensions?: string
-    ) => {
-      if (quantity <= 0) return;
-      lines.push({
-        id,
-        description,
-        quantity,
-        unit,
-        unitPrice,
-        group,
-        dimensions,
-      });
+        if (mounted) {
+          setCatalogue(
+            rows.filter((item: CatalogueItem) => item.is_active !== false)
+          );
+        }
+      } catch (error) {
+        if (mounted) {
+          setCatalogueError(
+            error instanceof Error
+              ? error.message
+              : "Unable to load material catalogue."
+          );
+        }
+      } finally {
+        if (mounted) setCatalogueLoading(false);
+      }
     };
 
-    // Board sheets.
-    boardGroups.forEach((group, index) => {
-      addLine(
-        `board-${index}`,
-        `${group.material} - ${group.colour} - ${group.thickness}mm`,
-        group.packing.sheets,
-        "sheet",
-        group.price,
-        "material",
-        `${Math.round(group.boardSize.width)} x ${Math.round(group.boardSize.height)} cm`
-      );
-    });
-
-    // Cutting and grooving are charged per board. Edging is charged per metre.
-    const totalSheets = boardGroups.reduce(
-      (sum, group) => sum + group.packing.sheets,
-      0
-    );
-
-    const cutting = findItem(catalogue, ["cutting"], 20);
-    const edging = findItem(catalogue, ["edging"], 8);
-    const grooving = findItem(catalogue, ["grooving"], 10);
-
-    addLine("cutting", "Board cutting", totalSheets, "sheet", cutting.price, "processing");
-    // Provisional upper-bound: full perimeter of every cut panel. Confirm exposed-edge
-    // rules before treating this as the final production edging quantity.
-    const edgingMetres = panels.reduce(
-      (sum, panel) => sum + (2 * (panel.width + panel.height) * panel.quantity) / 100,
-      0
-    );
-    addLine("edging", "Board edging — full panel perimeter estimate", Number(edgingMetres.toFixed(2)), "metre", edging.price, "processing");
-    addLine("grooving", "Board grooving allowance", totalSheets, "sheet", grooving.price, "processing");
-
-    if (isKitchen) {
-      const baseWidth = allCabinets
-        .filter((cabinet) => cabinet.type === "BC" || cabinet.type === "DC")
-        .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
-
-      // Stone stock is approximately 180 x 280 cm. At 60 cm depth, one
-      // sheet yields three 60 x 280 cm strips. Count whole sheets, not m².
-      const stone = findItem(catalogue, ["worktop", "stone"], 3500);
-      const stoneStrips = Math.ceil(baseWidth / 280);
-      const stoneSheets = Math.ceil(stoneStrips / 3);
-      addLine(
-        "worktop",
-        "Kitchen worktop / stone (180 x 280 cm sheet)",
-        stoneSheets,
-        "sheet",
-        stone.price,
-        "worktop",
-        "60 cm depth; 3 strips per sheet"
-      );
-
-      const floorRunWidth = allCabinets
-        .filter((cabinet) => cabinet.type === "BC" || cabinet.type === "DC" || cabinet.type === "TC")
-        .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
-      const skirting = findItem(catalogue, ["skirting"], 120);
-      const skirtingLength = Math.ceil(floorRunWidth / 300);
-      addLine(
-        "skirting",
-        "Kitchen skirting (BC + DC + TC, including island)",
-        skirtingLength,
-        "3m length",
-        skirting.price,
-        "hardware"
-      );
-
-      const lProfile = findItem(catalogue, ["aluminium l shape profile handle", "l shape"], 170);
-      const uProfile = findItem(catalogue, ["aluminium u shape profile handle", "u shape"], 250);
-      const lBars = Math.ceil(baseWidth / 300);
-      const drawerFrontWidth = allCabinets
-        .filter((cabinet) => cabinet.type === "DC")
-        .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
-      const uBars = Math.ceil(drawerFrontWidth / 300);
-      addLine("l-profile", "Aluminium L profile handle (BC + DC, including island)", lBars, "3m length", lProfile.price, "hardware");
-      addLine("u-profile", "Aluminium U profile handle (DC drawer fronts)", uBars, "3m length", uProfile.price, "hardware");
-    }
-
-    // One pack is a pair of hinges: BC/WC/Loft one pack per door; TC two packs; DC none.
-    const totalDoorHingePacks = allCabinets.reduce((sum, cabinet) => {
-      const packsPerDoor = cabinet.type === "TC" ? 2 :
-        cabinet.type === "BC" || cabinet.type === "WC" || cabinet.type === "Loft" ? 1 : 0;
-      return sum + (cabinet.woodenDoors + cabinet.glassDoors) * cabinet.quantity * packsPerDoor;
-    }, 0);
-    const woodenDoorCount = allCabinets.reduce(
-      (sum, cabinet) => sum + cabinet.woodenDoors * cabinet.quantity,
-      0
-    );
-
-    const hingeItem = catalogue.find((item) => {
-      const name = item.material_name.toLowerCase();
-      return name.includes("hinge") &&
-        !name.includes("supermarket") &&
-        !name.includes("by-fold") &&
-        !name.includes("folding");
-    });
-    const hinge = { item: hingeItem || null, price: Number(hingeItem?.unit_price ?? 50), unit: hingeItem?.unit || "pack" };
-    addLine(
-      "hinges",
-      "Cabinet door hinges (1 pack = 2 physical hinges; BC/WC/Loft 1 pack per door, TC 2 packs per door)",
-      totalDoorHingePacks,
-      "pack of 2 hinges",
-      hinge.price,
-      "hardware"
-    );
-
-    const pushToOpenItem = catalogue.find((item) => {
-      const name = item.material_name.toLowerCase();
-      return name.includes("push to open") && !name.includes("drawer") && !name.includes("rail");
-    });
-    const pushToOpenPrice = Number(pushToOpenItem?.unit_price ?? 10);
-    const pushToOpenDoorCount = allCabinets.reduce(
-      (sum, cabinet) => sum + (cabinet.type === "DC" ? 0 : (cabinet.woodenDoors + cabinet.glassDoors) * cabinet.quantity),
-      0
-    );
-    addLine("push-to-open", "Push-to-open mechanism (per cabinet door; excludes DC drawer fronts)", pushToOpenDoorCount, "piece", pushToOpenPrice, "hardware");
-
-    const drawerCount = allCabinets.reduce(
-      (sum, cabinet) => sum + cabinet.drawers * cabinet.quantity,
-      0
-    );
-
-    const rails = findItem(catalogue, ["undermount drawer rails"], 230);
-    addLine(
-      "drawer-rails",
-      "Undermount drawer rail packs",
-      drawerCount,
-      "pack",
-      rails.price,
-      "hardware"
-    );
-
-    const shelfCount = allCabinets.reduce(
-      (sum, cabinet) => sum + cabinet.shelves * cabinet.quantity,
-      0
-    );
-
-    const pins = findItem(catalogue, ["shelf pins"], 1);
-    addLine("shelf-pins", "Shelf pins", shelfCount * 4, "piece", pins.price, "hardware");
-
-    const floorCabinetCount = allCabinets
-      .filter((cabinet) => cabinet.type === "BC" || cabinet.type === "DC" || cabinet.type === "TC")
-      .reduce((sum, cabinet) => sum + cabinet.quantity, 0);
-
-    const legs = findItem(catalogue, ["cabinet legs"], 50);
-    addLine("legs", "Cabinet legs (one set of four per floor-standing cabinet)", floorCabinetCount, "set of 4", legs.price, "hardware");
-
-    const glassDoorCount = allCabinets.reduce(
-      (sum, cabinet) => sum + cabinet.glassDoors * cabinet.quantity,
-      0
-    );
-
-    const glassShelfCount = allCabinets.reduce(
-      (sum, cabinet) => sum + cabinet.glassShelves * cabinet.quantity,
-      0
-    );
-
-    if (glassDoorCount > 0) {
-      // Glass stock is 40 x 280 cm. Each door panel is split into pieces no
-      // taller than 240 cm, then packed against the actual stock dimensions.
-      const glass = findItem(catalogue, ["glass 40", "40x280", "40 x 280"], 350);
-      const glassParts: Panel[] = [];
-      for (const cabinet of allCabinets) {
-        if (cabinet.glassDoors <= 0 || cabinet.woodenDoors + cabinet.glassDoors <= 0) continue;
-        const doorWidth = cabinet.width / (cabinet.woodenDoors + cabinet.glassDoors);
-        for (let door = 0; door < cabinet.glassDoors * cabinet.quantity; door++) {
-          let remainingWidth = doorWidth;
-          while (remainingWidth > 0) {
-            const partWidth = Math.min(40, remainingWidth);
-            let remainingHeight = cabinet.height;
-            while (remainingHeight > 0) {
-              const partHeight = Math.min(280, remainingHeight);
-              const part = makePanel(
-                "Glass door panel section", partWidth, partHeight, 0,
-                "Clear", "Glass", 1, cabinet.id
-              );
-              if (part) glassParts.push(part);
-              remainingHeight -= partHeight;
-            }
-            remainingWidth -= partWidth;
-          }
-        }
-      }
-      const glassPacking = packPanels(glassParts, 40, 280);
-      addLine(
-        "glass-doors",
-        "Glass for cabinet doors (40 x 280 cm stock; cut and nested by panel size)",
-        glassPacking.sheets,
-        "40 x 280 cm sheet",
-        glass.price,
-        "glass"
-      );
-
-      const profile = findItem(catalogue, ["glass profile with handle 3m"], 260);
-      // Frame the cabinet perimeter once per glass-fronted cabinet, not each door.
-      const profileLength = allCabinets.reduce((sum, cabinet) => {
-        if (cabinet.glassDoors <= 0) return sum;
-        return sum + 2 * (cabinet.width + cabinet.height) * cabinet.quantity;
-      }, 0);
-      addLine(
-        "glass-profile",
-        "Glass cabinet perimeter frame profile",
-        Math.ceil(profileLength / 300),
-        "3m length",
-        profile.price,
-        "glass-profile"
-      );
-
-      const glassCabinetCount = allCabinets.reduce(
-        (sum, cabinet) => sum + (cabinet.glassDoors > 0 ? cabinet.quantity : 0),
-        0
-      );
-      const glassLedItem = catalogue.find((item) => {
-        const name = item.material_name.toLowerCase();
-        return (name.includes("light strip") || name.includes("led strip")) &&
-          !name.includes("case") && !name.includes("profile");
-      });
-      addLine(
-        "glass-led",
-        "LED lighting for glass-fronted cabinets",
-        glassCabinetCount,
-        glassLedItem?.unit || "strip",
-        Number(glassLedItem?.unit_price ?? 75),
-        "hardware"
-      );
-    }
-
-    // Optional additional LED strip lighting for locations outside glass cabinets.
-    if (additionalLedLength > 0 && additionalLedItemId) {
-      const selectedLed = ledStripItems.find((item) => item.id === additionalLedItemId);
-      if (selectedLed) {
-        const unitText = `${selectedLed.unit || ""} ${selectedLed.dimensions || ""} ${selectedLed.description || ""}`.toLowerCase();
-        const unitMatch = unitText.match(/(\d+(?:\.\d+)?)\s*(?:m|metre|meter)(?:s|re)?\b/);
-        const unitLength = unitMatch ? Math.max(0.01, Number(unitMatch[1])) : 1;
-        const stripUnits = Math.ceil(additionalLedLength / unitLength);
-        addLine(
-          "additional-led-strip",
-          `Additional LED strip lighting (${additionalLedLength}m required; ${unitLength}m per catalogue unit)`,
-          stripUnits,
-          selectedLed.unit || "unit",
-          Number(selectedLed.unit_price || 0),
-          "hardware"
-        );
-      }
-    }
-
-    if (glassShelfCount > 0) {
-      const glass = findItem(catalogue, ["glass 40", "40x280", "40 x 280"], 350);
-      const glassShelfArea = allCabinets.reduce(
-        (sum, cabinet) =>
-          sum +
-          (cabinet.width * cabinet.depth * cabinet.glassShelves * cabinet.quantity) /
-            10000,
-        0
-      );
-
-      addLine(
-        "glass-shelves",
-        "Tempered glass shelves",
-        Number((glassShelfArea / ((40 * 280) / 10000)).toFixed(2)),
-        "sheet equivalent",
-        glass.price,
-        "glass"
-      );
-    }
-
-    if (isWardrobe) {
-      const handles = findItem(catalogue, ["wardrobe handle", "handle pair"], 40);
-      const handleDoors = woodenDoorCount;
-      addLine("wardrobe-handles", "Wardrobe handles", handleDoors, "pair", handles.price, "hardware");
-    }
-
-    selectedAccessories.forEach((selection) => {
-      const item = catalogue.find((entry) => entry.id === selection.id);
-      if (!item) return;
-
-      addLine(
-        `accessory-${item.id}`,
-        item.material_name,
-        selection.quantity,
-        item.unit,
-        Number(item.unit_price || 0),
-        "accessory"
-      );
-    });
-
-    const mainProjectCost = lines
-      .filter((line) => line.group !== "accessory")
-      .reduce((sum, line) => sum + line.quantity * line.unitPrice, 0);
-
-    const accessoryTotal = lines
-      .filter((line) => line.group === "accessory")
-      .reduce((sum, line) => sum + line.quantity * line.unitPrice, 0);
-
-    const labourTotal = Math.max(0, labour);
-    const transportTotal = Math.max(0, transport);
-    const serviceTotal = Math.max(0, otherService);
-
-    const projectSubtotal = mainProjectCost + accessoryTotal;
-    const markup = projectSubtotal * (markupPercent / 100);
-    const beforeDiscount = projectSubtotal + markup;
-    const discount = beforeDiscount * (discountPercent / 100);
-    const expensesAfterDiscount = labourTotal + transportTotal + serviceTotal;
-    const grandTotal = beforeDiscount - discount + expensesAfterDiscount;
-
-    return {
-      lines,
-      mainProjectCost,
-      accessoryTotal,
-      labourTotal,
-      transportTotal,
-      serviceTotal,
-      markup,
-      discount,
-      grandTotal,
-      projectSubtotal,
-      expensesAfterDiscount,
-      preMarkup: projectSubtotal,
+    loadCatalogue();
+    return () => {
+      mounted = false;
     };
-  }, [
-    boardGroups,
-    catalogue,
-    allCabinets,
-    selectedAccessories,
-    labour,
-    transport,
-    otherService,
-    additionalLedItemId,
-    additionalLedLength,
-    ledStripItems,
-    markupPercent,
-    discountPercent,
-    isKitchen,
-    isWardrobe,
-  ]);
+  }, []);
 
-  const accessories = useMemo(
+  const calculations = useMemo(
     () =>
-      catalogue.filter((item) =>
-        ["accessory", "accessories"].includes(item.item_type.toLowerCase()) ||
-        item.category.toLowerCase().includes("accessor")
+      spaces.map((space) =>
+        calculateSpace(space, catalogue, {
+          labour: spaces.length === 1 ? labour : labour / spaces.length,
+          transport: spaces.length === 1 ? transport : transport / spaces.length,
+          otherService:
+            spaces.length === 1 ? otherService : otherService / spaces.length,
+          markupPercent,
+          discountPercent,
+          includeStone,
+          additionalLedLength:
+            spaces.length === 1 ? additionalLedLength : additionalLedLength / spaces.length,
+          ledItemId,
+        })
       ),
-    [catalogue]
+    [
+      spaces,
+      catalogue,
+      labour,
+      transport,
+      otherService,
+      markupPercent,
+      discountPercent,
+      includeStone,
+      additionalLedLength,
+      ledItemId,
+    ]
   );
 
-  const updateWall = (wallId: string, updates: Partial<Wall>) => {
-    setWalls((current) =>
-      current.map((wall) =>
-        wall.id === wallId ? { ...wall, ...updates } : wall
-      )
-    );
-  };
+  const totals = useMemo(
+    () =>
+      calculations.reduce(
+        (acc, calculation) => ({
+          mainProjectCost: acc.mainProjectCost + calculation.mainProjectCost,
+          accessoryTotal: acc.accessoryTotal + calculation.accessoryTotal,
+          labourTotal: acc.labourTotal + calculation.labourTotal,
+          transportTotal: acc.transportTotal + calculation.transportTotal,
+          serviceTotal: acc.serviceTotal + calculation.serviceTotal,
+          markup: acc.markup + calculation.markup,
+          discount: acc.discount + calculation.discount,
+          grandTotal: acc.grandTotal + calculation.grandTotal,
+        }),
+        {
+          mainProjectCost: 0,
+          accessoryTotal: 0,
+          labourTotal: 0,
+          transportTotal: 0,
+          serviceTotal: 0,
+          markup: 0,
+          discount: 0,
+          grandTotal: 0,
+        }
+      ),
+    [calculations]
+  );
+
+  const updateSpace = useCallback(
+    (spaceId: string, updater: (space: Space) => Space) => {
+      setSpaces((current) =>
+        current.map((space) =>
+          space.id === spaceId ? updater(space) : space
+        )
+      );
+    },
+    []
+  );
 
   const updateCabinet = (
-    wallId: string,
+    spaceId: string,
     cabinetId: string,
     updates: Partial<Cabinet>
   ) => {
-    setWalls((current) =>
-      current.map((wall) =>
-        wall.id === wallId
-          ? {
-              ...wall,
-              cabinets: wall.cabinets.map((cabinet) =>
-                cabinet.id === cabinetId
-                  ? { ...cabinet, ...updates }
-                  : cabinet
-              ),
-            }
-          : wall
-      )
-    );
-  };
-
-  const updateIslandCabinet = (
-    cabinetId: string,
-    updates: Partial<Cabinet>
-  ) => {
-    setIslandCabinets((current) =>
-      current.map((cabinet) =>
+    updateSpace(spaceId, (space) => ({
+      ...space,
+      cabinets: space.cabinets.map((cabinet) =>
         cabinet.id === cabinetId ? { ...cabinet, ...updates } : cabinet
-      )
-    );
-  };
-
-  const addCabinetToWall = (wallId: string, type: CabinetType) => {
-    setWalls((current) =>
-      current.map((wall) =>
-        wall.id === wallId
-          ? { ...wall, cabinets: [...wall.cabinets, defaultCabinet(type)] }
-          : wall
-      )
-    );
-  };
-
-  const addIslandCabinet = (type: CabinetType) => {
-    setIslandCabinets((current) => [...current, defaultCabinet(type)]);
-  };
-
-  const removeCabinet = (wallId: string, cabinetId: string) => {
-    setWalls((current) =>
-      current.map((wall) =>
-        wall.id === wallId
-          ? {
-              ...wall,
-              cabinets: wall.cabinets.filter((cabinet) => cabinet.id !== cabinetId),
-            }
-          : wall
-      )
-    );
-  };
-
-  const removeIslandCabinet = (cabinetId: string) => {
-    setIslandCabinets((current) =>
-      current.filter((cabinet) => cabinet.id !== cabinetId)
-    );
-  };
-
-  const addWall = () => {
-    setWalls((current) => [
-      ...current,
-      defaultWall(`Wall ${current.length + 1}`),
-    ]);
-  };
-
-  const setAccessoryQuantity = (id: string, quantity: number) => {
-    setSelectedAccessories((current) => {
-      const existing = current.find((item) => item.id === id);
-
-      if (quantity <= 0) {
-        return current.filter((item) => item.id !== id);
-      }
-
-      if (existing) {
-        return current.map((item) =>
-          item.id === id ? { ...item, quantity } : item
-        );
-      }
-
-      return [...current, { id, quantity }];
-    });
-  };
-
-  const makeQuotationData = (): KBXQuotationData => {
-    const quotationLines: KBXQuotationLine[] = costing.lines.map((line) => ({
-      id: line.id,
-      description: line.description,
-      quantity: line.quantity,
-      unit: line.unit,
-      unitPrice: line.unitPrice,
-      group: line.group,
-      dimensions: line.dimensions,
+      ),
     }));
+  };
 
-    // Customer PDF separates the project cost, accessories and markup, then
-    // places labour/expenses after the project discount. Glass/worktop already
-    // exist within costing.mainProjectCost and are not duplicated here.
-    const customerLines: KBXQuotationLine[] = [
-      {
-        id: "customer-project",
-        description: "Materials, fabrication and hardware",
-        quantity: 1,
-        unit: "project",
-        unitPrice: costing.mainProjectCost,
-        group: "material",
-      },
-      {
-        id: "customer-accessories",
-        description: "Selected accessories",
-        quantity: 1,
-        unit: "project",
-        unitPrice: costing.accessoryTotal,
-        group: "accessory",
-      },
-      {
-        id: "customer-markup",
-        description: "Project markup",
-        quantity: 1,
-        unit: "project",
-        unitPrice: costing.markup,
-        group: "markup",
-      },
-      {
-        id: "customer-labour",
-        description: "Labour and installation",
-        quantity: 1,
-        unit: "service",
-        unitPrice: costing.labourTotal,
-        group: "service",
-      },
-      {
-        id: "customer-transport",
-        description: "Transport",
-        quantity: 1,
-        unit: "service",
-        unitPrice: costing.transportTotal,
-        group: "service",
-      },
-      {
-        id: "customer-other-services",
-        description: "Other services and expenses",
-        quantity: 1,
-        unit: "service",
-        unitPrice: costing.serviceTotal,
-        group: "service",
-      },
-    ].filter((line) => line.unitPrice > 0);
+  const addSpace = () => {
+    const newSpace = defaultSpace(`Space ${spaces.length + 1}`);
+    setSpaces((current) => [...current, newSpace]);
+    setActiveSpaceId(newSpace.id);
+    setActiveTab("project");
+  };
+
+  const removeSpace = (spaceId: string) => {
+    if (spaces.length === 1) {
+      setMessage("A quotation must contain at least one space.");
+      return;
+    }
+    const remaining = spaces.filter((space) => space.id !== spaceId);
+    setSpaces(remaining);
+    if (activeSpaceId === spaceId) setActiveSpaceId(remaining[0].id);
+  };
+
+  const addCabinet = (type: CabinetType) => {
+    if (!activeSpace) return;
+    const cabinet = defaultCabinet(type, activeSpace);
+    updateSpace(activeSpace.id, (space) => ({
+      ...space,
+      cabinets: [...space.cabinets, cabinet],
+    }));
+  };
+
+  const removeCabinet = (cabinetId: string) => {
+    if (!activeSpace) return;
+    updateSpace(activeSpace.id, (space) => ({
+      ...space,
+      cabinets: space.cabinets.filter((cabinet) => cabinet.id !== cabinetId),
+    }));
+  };
+
+  const accessoryItems = catalogue.filter((item) => {
+    const category = (item.category || "").toLowerCase();
+    const name = itemName(item).toLowerCase();
+    return (
+      category.includes("access") ||
+      category.includes("hardware") ||
+      name.includes("rack") ||
+      name.includes("bin") ||
+      name.includes("basket") ||
+      name.includes("tray") ||
+      name.includes("lazy susan") ||
+      name.includes("sink") ||
+      name.includes("pull")
+    );
+  });
+
+  const boardItems18 = catalogue.filter((item) => {
+    const text = `${itemName(item)} ${item.thickness || ""}`.toLowerCase();
+    return text.includes("18mm") || String(item.thickness || "").includes("18");
+  });
+
+  const backItems4 = catalogue.filter((item) => {
+    const text = `${itemName(item)} ${item.thickness || ""}`.toLowerCase();
+    return text.includes("4mm") || String(item.thickness || "").includes("4");
+  });
+
+  const ledItems = catalogue.filter((item) =>
+    itemName(item).toLowerCase().includes("led")
+  );
+
+  const customerLines: KBXQuotationLine[] = calculations.flatMap(
+    (calculation) =>
+      calculation.lines.map((line) => ({
+        ...line,
+        description: `${calculation.space.name}: ${line.description}`,
+      }))
+  );
+
+  const quotationData = (): KBXQuotationData => {
+    const quotationSpaces: KBXQuotationSpace[] = calculations.map(
+      (calculation) => ({
+        id: calculation.space.id,
+        name: calculation.space.name,
+        projectType: calculation.space.projectType,
+        lines: calculation.lines,
+        mainProjectCost: calculation.mainProjectCost,
+        markup: calculation.markup,
+        discount: calculation.discount,
+        accessoryTotal: calculation.accessoryTotal,
+        labourTotal: calculation.labourTotal,
+        transportTotal: calculation.transportTotal,
+        serviceTotal: calculation.serviceTotal,
+        subtotal: calculation.subtotal,
+        grandTotal: calculation.grandTotal,
+        notes: calculation.space.notes,
+      })
+    );
 
     return {
       quotationNumber,
-      issueDate: new Date().toLocaleDateString("en-GB"),
+      issueDate,
       clientName,
       clientPhone,
       clientEmail,
       projectName,
-      projectType,
+      projectType: spaces.map((space) => space.projectType).join(", "),
       projectLocation,
       preparedBy,
       lines: customerLines,
-      mainProjectCost: costing.mainProjectCost,
-      markup: costing.markup,
-      discount: costing.discount,
-      accessoryTotal: costing.accessoryTotal,
-      grandTotal: costing.grandTotal,
-      labourTotal: costing.labourTotal,
-      transportTotal: costing.transportTotal,
+      spaces: quotationSpaces,
+      mainProjectCost: totals.mainProjectCost,
+      markup: totals.markup,
+      discount: totals.discount,
+      accessoryTotal: totals.accessoryTotal,
+      grandTotal: totals.grandTotal,
+      labourTotal: totals.labourTotal,
+      transportTotal: totals.transportTotal,
       notes,
       commencement,
       duration,
     };
   };
 
-  const handleInternalPdf = async () => {
-    setBusy(true);
-    setMessage("");
-
-    try {
-      await generateInternalCostingPdf({
-        ...makeQuotationData(),
-        lines: costing.lines,
-        mainProjectCost: costing.mainProjectCost,
-        markup: costing.markup,
-        discount: costing.discount,
-        accessoryTotal: costing.accessoryTotal,
-        grandTotal: costing.grandTotal,
-      });
-      setMessage("Internal costing PDF generated.");
-    } catch (error) {
-      setMessage(
-        error instanceof Error ? error.message : "Unable to generate PDF."
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCustomerPdf = async () => {
+  const generatePdf = async (type: "customer" | "internal") => {
     if (!clientName.trim()) {
-      setMessage("Enter the client name before generating the quotation.");
+      setMessage("Enter the client's name before generating the quotation.");
+      setActiveTab("project");
       return;
     }
 
@@ -1164,8 +980,14 @@ export default function PricingAndQuotationsPage() {
     setMessage("");
 
     try {
-      await generateCustomerQuotationPdf(makeQuotationData());
-      setMessage("Customer quotation generated.");
+      const data = quotationData();
+      if (type === "customer") {
+        await generateCustomerQuotationPdf(data);
+        setMessage("Customer quotation PDF generated.");
+      } else {
+        await generateInternalCostingPdf(data);
+        setMessage("Internal costing PDF generated.");
+      }
     } catch (error) {
       setMessage(
         error instanceof Error ? error.message : "Unable to generate PDF."
@@ -1175,1152 +997,1067 @@ export default function PricingAndQuotationsPage() {
     }
   };
 
+  const updateAccessoryQuantity = (
+    spaceId: string,
+    itemId: string,
+    quantity: number
+  ) => {
+    updateSpace(spaceId, (space) => {
+      const accessories = { ...space.accessories };
+      if (quantity <= 0) delete accessories[itemId];
+      else accessories[itemId] = quantity;
+      return { ...space, accessories };
+    });
+  };
+
   const tabs = [
-    { id: "project", label: "Project" },
-    { id: "layout", label: "Wall layout" },
-    { id: "construction", label: "Cabinet construction" },
-    { id: "materials", label: "Materials & accessories" },
-    { id: "costing", label: "Internal costing" },
-    { id: "quotation", label: "Quotation" },
+    ["project", "Project details"],
+    ["layout", "Space & cabinets"],
+    ["materials", "Materials & accessories"],
+    ["costing", "Internal costing"],
+    ["quotation", "Quotation"],
   ] as const;
 
-  const tabClass = (active: boolean) =>
-    `whitespace-nowrap border-b-2 px-4 py-3 text-sm font-semibold transition ${
-      active
-        ? "border-red-800 text-red-800"
-        : "border-transparent text-gray-500 hover:text-gray-900"
-    }`;
-
-  const renderCabinet = (
-    cabinet: Cabinet,
-    onUpdate: (updates: Partial<Cabinet>) => void,
-    onRemove: () => void
-  ) => (
-    <div
-      key={cabinet.id}
-      className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm"
-    >
-      <div className="mb-4 flex items-center justify-between gap-3">
-        <div>
-          <h4 className="font-bold text-gray-900">
-            {cabinet.type} cabinet
-          </h4>
-          <p className="text-xs text-gray-500">
-            {cabinet.type === "BC"
-              ? "Base cabinet"
-              : cabinet.type === "DC"
-                ? "Drawer cabinet"
-                : cabinet.type === "WC"
-                  ? "Upper cabinet"
-                  : cabinet.type === "TC"
-                    ? "Tall cabinet"
-                    : "Loft cabinet"}
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={onRemove}
-          className="rounded-lg border border-red-200 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50"
-        >
-          Remove
-        </button>
-      </div>
-
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-        {[
-          { label: "Width (cm)", key: "width", min: 1 },
-          { label: "Height (cm)", key: "height", min: 1 },
-          { label: "Depth (cm)", key: "depth", min: 1 },
-          { label: "Quantity", key: "quantity", min: 1 },
-        ].map((field) => (
-          <label key={field.key}>
-            <span className={labelClass()}>{field.label}</span>
-            <input
-              className={inputClass()}
-              type="number"
-              min={field.min}
-              value={cabinet[field.key as keyof Cabinet] as number}
-              onChange={(event) =>
-                onUpdate({
-                  [field.key]: Math.max(
-                    field.min,
-                    numberValue(event.target.value, field.min)
-                  ),
-                })
-              }
-            />
-          </label>
-        ))}
-
-        {cabinet.type !== "DC" && (
-          <>
-            <label>
-              <span className={labelClass()}>Wooden doors</span>
-              <input
-                className={inputClass()}
-                type="number"
-                min="0"
-                value={cabinet.woodenDoors}
-                onChange={(event) =>
-                  onUpdate({ woodenDoors: Math.max(0, numberValue(event.target.value)) })
-                }
-              />
-            </label>
-            <label>
-              <span className={labelClass()}>Glass doors</span>
-              <input
-                className={inputClass()}
-                type="number"
-                min="0"
-                value={cabinet.glassDoors}
-                onChange={(event) =>
-                  onUpdate({ glassDoors: Math.max(0, numberValue(event.target.value)) })
-                }
-              />
-            </label>
-          </>
-        )}
-
-        <label>
-          <span className={labelClass()}>Drawers</span>
-          <input
-            className={inputClass()}
-            type="number"
-            min="0"
-            value={cabinet.drawers}
-            onChange={(event) =>
-              onUpdate({
-                drawers: Math.max(0, numberValue(event.target.value)),
-              })
-            }
-          />
-        </label>
-
-        <label>
-          <span className={labelClass()}>Board shelves</span>
-          <input
-            className={inputClass()}
-            type="number"
-            min="0"
-            value={cabinet.shelves}
-            onChange={(event) =>
-              onUpdate({
-                shelves: Math.max(0, numberValue(event.target.value)),
-              })
-            }
-          />
-        </label>
-
-        <label>
-          <span className={labelClass()}>Glass shelves</span>
-          <input
-            className={inputClass()}
-            type="number"
-            min="0"
-            value={cabinet.glassShelves}
-            onChange={(event) =>
-              onUpdate({
-                glassShelves: Math.max(0, numberValue(event.target.value)),
-              })
-            }
-          />
-        </label>
-
-        <label>
-          <span className={labelClass()}>Carcass colour</span>
-          <input
-            className={inputClass()}
-            value={cabinet.carcassColour}
-            onChange={(event) =>
-              onUpdate({ carcassColour: event.target.value })
-            }
-            placeholder="White"
-          />
-        </label>
-
-        <label>
-          <span className={labelClass()}>Door colour</span>
-          <input
-            className={inputClass()}
-            value={cabinet.doorColour}
-            onChange={(event) => onUpdate({ doorColour: event.target.value })}
-            placeholder="White"
-          />
-        </label>
-        <label>
-          <span className={labelClass()}>Carcass board (18mm)</span>
-          <select className={inputClass()} value={cabinet.carcassMaterialId || boardMaterials18[0]?.id || ""} onChange={(event) => onUpdate({ carcassMaterialId: event.target.value })}>
-            {boardMaterials18.length === 0 && <option value="">No 18mm boards in catalogue</option>}
-            {boardMaterials18.map((item) => <option key={item.id} value={item.id}>{item.material_name} — {money(Number(item.unit_price || 0))}</option>)}
-          </select>
-        </label>
-        <label>
-          <span className={labelClass()}>Door / drawer-front board (18mm)</span>
-          <select className={inputClass()} value={cabinet.doorMaterialId || boardMaterials18[0]?.id || ""} onChange={(event) => onUpdate({ doorMaterialId: event.target.value })}>
-            {boardMaterials18.length === 0 && <option value="">No 18mm boards in catalogue</option>}
-            {boardMaterials18.map((item) => <option key={item.id} value={item.id}>{item.material_name} — {money(Number(item.unit_price || 0))}</option>)}
-          </select>
-        </label>
-        <label>
-          <span className={labelClass()}>Back panel (4mm)</span>
-          <select className={inputClass()} value={cabinet.backMaterialId || backMaterials4[0]?.id || ""} onChange={(event) => onUpdate({ backMaterialId: event.target.value })}>
-            {backMaterials4.length === 0 && <option value="">No 4mm back panels in catalogue</option>}
-            {backMaterials4.map((item) => <option key={item.id} value={item.id}>{item.material_name} — {money(Number(item.unit_price || 0))}</option>)}
-          </select>
-        </label>
-      </div>
-
-      <p className="mt-3 text-xs text-gray-500">
-        {cabinet.type === "DC"
-          ? "Drawer cabinet: no ordinary cabinet doors. Drawer fronts and drawer boxes are calculated separately."
-          : "Wooden door material is reduced automatically when glass doors are selected."}
-      </p>
-    </div>
-  );
-
   return (
-    <main className="min-h-screen bg-gray-50 px-4 py-6 text-gray-900 md:px-8">
-      <div className="mx-auto max-w-7xl">
-        <div className="mb-6 flex flex-col justify-between gap-4 md:flex-row md:items-end">
+    <main className="min-h-screen bg-neutral-100 px-4 py-6 text-neutral-900 md:px-8">
+      <div className="mx-auto max-w-7xl space-y-6">
+        <header className="flex flex-col justify-between gap-4 border-b border-neutral-300 pb-5 md:flex-row md:items-end">
           <div>
-            <p className="text-xs font-bold uppercase tracking-[0.2em] text-red-800">
+            <p className="text-xs font-bold uppercase tracking-[0.25em] text-red-800">
               KBX Spatial Atelier
             </p>
-            <h1 className="mt-1 text-2xl font-bold tracking-tight md:text-3xl">
+            <h1 className="mt-2 text-2xl font-bold tracking-tight md:text-3xl">
               Pricing & Quotations
             </h1>
-            <p className="mt-1 text-sm text-gray-500">
-              Project-specific construction calculations and quotation management.
+            <p className="mt-1 text-sm text-neutral-500">
+              Cabinetry estimation, internal costing and client quotations.
             </p>
           </div>
-
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              onClick={() => void loadCatalogue()}
-              className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-semibold hover:bg-gray-100"
+              onClick={addSpace}
+              className="rounded-lg bg-red-800 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-900"
             >
-              Refresh catalogue
+              + Add space
             </button>
-            <div className="rounded-lg bg-gray-900 px-4 py-2 text-sm font-semibold text-white">
-              {projectType}
-            </div>
+            <button
+              type="button"
+              onClick={() => generatePdf("internal")}
+              disabled={busy}
+              className="rounded-lg border border-neutral-400 bg-white px-4 py-2.5 text-sm font-semibold hover:bg-neutral-50 disabled:opacity-50"
+            >
+              Internal costing PDF
+            </button>
+            <button
+              type="button"
+              onClick={() => generatePdf("customer")}
+              disabled={busy}
+              className="rounded-lg bg-neutral-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-black disabled:opacity-50"
+            >
+              Customer quotation PDF
+            </button>
           </div>
-        </div>
-
-        <div className="mb-6 overflow-x-auto rounded-xl border border-gray-200 bg-white">
-          <nav className="flex min-w-max">
-            {tabs.map((tab) => (
-              <button
-                type="button"
-                key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
-                className={tabClass(activeTab === tab.id)}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </nav>
-        </div>
+        </header>
 
         {message && (
-          <div className="mb-4 rounded-lg border border-gray-200 bg-white px-4 py-3 text-sm">
+          <div className="rounded-lg border border-neutral-300 bg-white px-4 py-3 text-sm">
             {message}
           </div>
         )}
 
-        {!catalogueLoading && (boardMaterials18.length === 0 || backMaterials4.length === 0) && (
-          <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-            Board pricing needs active catalogue entries for 18mm chipboard/laminated boards and a 4mm back panel. Missing board types will currently calculate at GH₵0 until added to the catalogue.
+        {catalogueError && (
+          <div className="rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-900">
+            Catalogue could not be loaded: {catalogueError}. Material prices
+            may be incomplete until the catalogue is available.
           </div>
         )}
 
-        {catalogueError && (
-          <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-            Catalogue could not be loaded: {catalogueError}
-            <p className="mt-1 text-xs">
-              You can still review the layout, but catalogue-based prices may be zero.
+        <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="rounded-xl border border-neutral-200 bg-white p-4">
+            <p className="text-xs font-semibold uppercase text-neutral-500">
+              Spaces
+            </p>
+            <p className="mt-2 text-2xl font-bold">{spaces.length}</p>
+          </div>
+          <div className="rounded-xl border border-neutral-200 bg-white p-4">
+            <p className="text-xs font-semibold uppercase text-neutral-500">
+              Main project cost
+            </p>
+            <p className="mt-2 text-xl font-bold">
+              {money(totals.mainProjectCost)}
             </p>
           </div>
-        )}
+          <div className="rounded-xl border border-neutral-200 bg-white p-4">
+            <p className="text-xs font-semibold uppercase text-neutral-500">
+              Accessories
+            </p>
+            <p className="mt-2 text-xl font-bold">
+              {money(totals.accessoryTotal)}
+            </p>
+          </div>
+          <div className="rounded-xl border border-neutral-200 bg-neutral-900 p-4 text-white">
+            <p className="text-xs font-semibold uppercase text-neutral-300">
+              Quotation total
+            </p>
+            <p className="mt-2 text-xl font-bold">{money(totals.grandTotal)}</p>
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-neutral-200 bg-white p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold uppercase tracking-wide">
+              Quotation spaces
+            </h2>
+            <span className="text-xs text-neutral-500">
+              Each space is calculated separately and combined in the final PDF.
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {spaces.map((space) => (
+              <div
+                key={space.id}
+                className={`flex items-center overflow-hidden rounded-lg border ${
+                  activeSpace?.id === space.id
+                    ? "border-red-800 bg-red-50"
+                    : "border-neutral-200 bg-white"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => setActiveSpaceId(space.id)}
+                  className="px-3 py-2 text-sm font-semibold"
+                >
+                  {space.name}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => removeSpace(space.id)}
+                  title="Remove space"
+                  className="border-l border-neutral-200 px-2 py-2 text-neutral-500 hover:bg-red-100 hover:text-red-800"
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              onClick={addSpace}
+              className="rounded-lg border border-dashed border-neutral-400 px-3 py-2 text-sm font-semibold text-neutral-600 hover:border-red-800 hover:text-red-800"
+            >
+              + New space
+            </button>
+          </div>
+        </section>
+
+        <nav className="flex gap-1 overflow-x-auto rounded-xl border border-neutral-200 bg-white p-1">
+          {tabs.map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setActiveTab(key)}
+              className={`shrink-0 rounded-lg px-4 py-3 text-sm font-semibold ${
+                activeTab === key
+                  ? "bg-neutral-900 text-white"
+                  : "text-neutral-600 hover:bg-neutral-100"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
 
         {activeTab === "project" && (
-          <section className="space-y-6">
-            <div className="rounded-xl border border-gray-200 bg-white p-5">
-              <h2 className="mb-4 text-lg font-bold">Project information</h2>
-
-              <div className="grid gap-4 md:grid-cols-3">
+          <section className="grid gap-5 lg:grid-cols-2">
+            <div className="rounded-xl border border-neutral-200 bg-white p-5">
+              <h2 className="mb-4 text-lg font-bold">Client information</h2>
+              <div className="grid gap-4 sm:grid-cols-2">
                 <label>
-                  <span className={labelClass()}>Project type</span>
-                  <select
-                    className={inputClass()}
-                    value={projectType}
-                    onChange={(event) =>
-                      setProjectType(event.target.value as ProjectType)
-                    }
-                  >
-                    <option>Kitchen</option>
-                    <option>Wardrobe</option>
-                    <option>TV Unit</option>
-                    <option>Bed</option>
-                    <option>Full Interior</option>
-                  </select>
-                </label>
-
-                <label>
-                  <span className={labelClass()}>Quotation number</span>
+                  <span className={labelClass}>Client name *</span>
                   <input
-                    className={inputClass()}
-                    value={quotationNumber}
-                    onChange={(event) => setQuotationNumber(event.target.value)}
-                  />
-                </label>
-
-                <label>
-                  <span className={labelClass()}>Prepared by</span>
-                  <input
-                    className={inputClass()}
-                    value={preparedBy}
-                    onChange={(event) => setPreparedBy(event.target.value)}
-                  />
-                </label>
-
-                <label>
-                  <span className={labelClass()}>Client name</span>
-                  <input
-                    className={inputClass()}
+                    className={inputClass}
                     value={clientName}
                     onChange={(event) => setClientName(event.target.value)}
+                    placeholder="Client's full name"
                   />
                 </label>
-
                 <label>
-                  <span className={labelClass()}>Client phone</span>
+                  <span className={labelClass}>Phone number</span>
                   <input
-                    className={inputClass()}
+                    className={inputClass}
                     value={clientPhone}
                     onChange={(event) => setClientPhone(event.target.value)}
+                    placeholder="+233..."
                   />
                 </label>
-
                 <label>
-                  <span className={labelClass()}>Client email</span>
+                  <span className={labelClass}>Email address</span>
                   <input
-                    className={inputClass()}
+                    className={inputClass}
+                    type="email"
                     value={clientEmail}
                     onChange={(event) => setClientEmail(event.target.value)}
                   />
                 </label>
-
                 <label>
-                  <span className={labelClass()}>Project name</span>
+                  <span className={labelClass}>Project name</span>
                   <input
-                    className={inputClass()}
+                    className={inputClass}
                     value={projectName}
                     onChange={(event) => setProjectName(event.target.value)}
+                    placeholder="e.g. Residential kitchen"
                   />
                 </label>
-
                 <label>
-                  <span className={labelClass()}>Project location</span>
+                  <span className={labelClass}>Project location</span>
                   <input
-                    className={inputClass()}
+                    className={inputClass}
                     value={projectLocation}
                     onChange={(event) => setProjectLocation(event.target.value)}
                   />
                 </label>
+                <label>
+                  <span className={labelClass}>Prepared by</span>
+                  <input
+                    className={inputClass}
+                    value={preparedBy}
+                    onChange={(event) => setPreparedBy(event.target.value)}
+                  />
+                </label>
               </div>
             </div>
 
-            <div className="rounded-xl border border-gray-200 bg-white p-5">
-              <h3 className="font-bold">Project calculation mode</h3>
-              <p className="mt-1 text-sm text-gray-500">
-                Select the project type to organise the appropriate fabrication workflow.
-              </p>
-
-              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-                {(["Kitchen", "Wardrobe", "TV Unit", "Bed", "Full Interior"] as ProjectType[]).map(
-                  (type) => (
-                    <button
-                      type="button"
-                      key={type}
-                      onClick={() => setProjectType(type)}
-                      className={`rounded-xl border p-4 text-left text-sm font-semibold ${
-                        projectType === type
-                          ? "border-red-800 bg-red-50 text-red-900"
-                          : "border-gray-200 hover:border-gray-400"
-                      }`}
-                    >
-                      {type}
-                    </button>
-                  )
-                )}
+            <div className="rounded-xl border border-neutral-200 bg-white p-5">
+              <h2 className="mb-4 text-lg font-bold">Quotation information</h2>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label>
+                  <span className={labelClass}>Quotation number</span>
+                  <input
+                    className={inputClass}
+                    value={quotationNumber}
+                    onChange={(event) => setQuotationNumber(event.target.value)}
+                  />
+                </label>
+                <label>
+                  <span className={labelClass}>Issue date</span>
+                  <input
+                    className={inputClass}
+                    type="date"
+                    value={issueDate}
+                    onChange={(event) => setIssueDate(event.target.value)}
+                  />
+                </label>
+                <label>
+                  <span className={labelClass}>Expected commencement</span>
+                  <input
+                    className={inputClass}
+                    value={commencement}
+                    onChange={(event) => setCommencement(event.target.value)}
+                    placeholder="e.g. Within 2 weeks"
+                  />
+                </label>
+                <label>
+                  <span className={labelClass}>Estimated duration</span>
+                  <input
+                    className={inputClass}
+                    value={duration}
+                    onChange={(event) => setDuration(event.target.value)}
+                    placeholder="e.g. 3–4 weeks"
+                  />
+                </label>
               </div>
+              <label className="mt-4 block">
+                <span className={labelClass}>Quotation notes</span>
+                <textarea
+                  className={inputClass}
+                  rows={4}
+                  value={notes}
+                  onChange={(event) => setNotes(event.target.value)}
+                  placeholder="Additional information for the quotation..."
+                />
+              </label>
             </div>
 
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => setActiveTab("layout")}
-                className="rounded-lg bg-red-900 px-5 py-3 text-sm font-semibold text-white hover:bg-red-800"
-              >
-                Continue to dimensions
-              </button>
-            </div>
-          </section>
-        )}
-
-        {activeTab === "layout" && (
-          <section className="space-y-6">
-            {isKitchen || isWardrobe || isTV || projectType === "Full Interior" ? (
-              <>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-lg font-bold">Wall measurements and divisions</h2>
-                    <p className="text-sm text-gray-500">
-                      Enter each wall length, then divide it into cabinet widths.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={addWall}
-                    className="rounded-lg bg-gray-900 px-4 py-2 text-sm font-semibold text-white"
-                  >
-                    + Add wall
-                  </button>
-                </div>
-
-                {walls.map((wall) => {
-                  const floorUsed = wall.cabinets
-                    .filter((cabinet) => cabinet.type === "BC" || cabinet.type === "DC" || cabinet.type === "TC")
-                    .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
-                  const tallWidth = wall.cabinets
-                    .filter((cabinet) => cabinet.type === "TC")
-                    .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
-                  const upperUsed = wall.cabinets
-                    .filter((cabinet) => cabinet.type === "WC" || cabinet.type === "Loft")
-                    .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
-                  const upperAllocation = Math.max(0, wall.length - tallWidth);
-                  const floorRemaining = wall.length - floorUsed;
-                  const upperRemaining = upperAllocation - upperUsed;
-
-                  return (
-                    <div
-                      key={wall.id}
-                      className="rounded-xl border border-gray-200 bg-white p-5"
-                    >
-                      <div className="mb-4 grid gap-3 md:grid-cols-3">
-                        <label>
-                          <span className={labelClass()}>Wall name</span>
-                          <input
-                            className={inputClass()}
-                            value={wall.name}
-                            onChange={(event) =>
-                              updateWall(wall.id, { name: event.target.value })
-                            }
-                          />
-                        </label>
-                        <label>
-                          <span className={labelClass()}>Total wall length (cm)</span>
-                          <input
-                            className={inputClass()}
-                            type="number"
-                            min="1"
-                            value={wall.length}
-                            onChange={(event) =>
-                              updateWall(wall.id, {
-                                length: Math.max(1, numberValue(event.target.value, 1)),
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          <span className={labelClass()}>Wall height (cm)</span>
-                          <input
-                            className={inputClass()}
-                            type="number"
-                            min="1"
-                            value={wall.height}
-                            onChange={(event) =>
-                              updateWall(wall.id, {
-                                height: Math.max(1, numberValue(event.target.value, 1)),
-                              })
-                            }
-                          />
-                        </label>
-                      </div>
-
-                      <div className="mb-4 grid gap-3 rounded-lg bg-gray-50 p-3 text-center md:grid-cols-2">
-                        <div className="rounded-lg bg-white p-3">
-                          <p className="text-xs font-semibold text-gray-500">Floor-level allocation (BC + DC + TC)</p>
-                          <p className="font-bold">{floorUsed} / {wall.length} cm used</p>
-                          <p className={`text-sm font-semibold ${floorRemaining < 0 ? "text-red-700" : "text-green-700"}`}>Remaining: {floorRemaining} cm</p>
-                        </div>
-                        <div className="rounded-lg bg-white p-3">
-                          <p className="text-xs font-semibold text-gray-500">Upper-level allocation (WC + Loft)</p>
-                          <p className="font-bold">{upperUsed} / {upperAllocation} cm used</p>
-                          <p className={`text-sm font-semibold ${upperRemaining < 0 ? "text-red-700" : "text-green-700"}`}>Remaining: {upperRemaining} cm</p>
-                          <p className="text-xs text-gray-500">Upper allocation excludes {tallWidth} cm occupied by TC.</p>
-                        </div>
-                      </div>
-                      {(floorRemaining < 0 || upperRemaining < 0) && (
-                        <p className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-800">
-                          {floorRemaining < 0 ? `Floor-level cabinets exceed the wall by ${Math.abs(floorRemaining)} cm. ` : ""}
-                          {upperRemaining < 0 ? `WC/Loft exceed the upper allocation by ${Math.abs(upperRemaining)} cm.` : ""}
-                          Reduce the relevant cabinet widths or quantities.
-                        </p>
-                      )}
-
-                      <div className="space-y-3">
-                        {wall.cabinets.map((cabinet) =>
-                          renderCabinet(
-                            cabinet,
-                            (updates) =>
-                              updateCabinet(wall.id, cabinet.id, updates),
-                            () => removeCabinet(wall.id, cabinet.id)
-                          )
-                        )}
-                      </div>
-
-                      {floorRemaining > 0 && (
-                        <div className="mt-4 rounded-lg border border-dashed border-gray-300 bg-gray-50 p-3">
-                          <p className="text-sm font-semibold">
-                            Remaining floor-level width: {floorRemaining} cm
-                          </p>
-                          <p className="mt-1 text-xs text-gray-500">
-                            This width can be used as a filler or allocated to another cabinet.
-                            A remaining floor-level width of 60 cm or less may be configured as a single-door cabinet.
-                          </p>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const cabinet = defaultCabinet("BC");
-                              cabinet.width = floorRemaining;
-                              cabinet.height = wall.height;
-                              cabinet.woodenDoors = floorRemaining <= 60 ? 1 : 2;
-                              setWalls((current) =>
-                                current.map((item) =>
-                                  item.id === wall.id
-                                    ? { ...item, cabinets: [...item.cabinets, cabinet] }
-                                    : item
-                                )
-                              );
-                            }}
-                            className="mt-2 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-semibold hover:bg-gray-100"
-                          >
-                            Use remaining width as BC cabinet
-                          </button>
-                        </div>
-                      )}
-
-                      <div className="mt-4 flex flex-wrap gap-2">
-                        {(["BC", "DC", "WC", "TC", "Loft"] as CabinetType[]).map(
-                          (type) => (
-                            <button
-                              type="button"
-                              key={type}
-                              onClick={() => addCabinetToWall(wall.id, type)}
-                              className="rounded-lg border border-gray-300 px-3 py-2 text-xs font-semibold hover:bg-gray-50"
-                            >
-                              + {type}
-                            </button>
-                          )
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {isKitchen && (
-                  <div className="rounded-xl border border-gray-200 bg-white p-5">
-                    <div className="flex items-center justify-between gap-3">
-                      <div>
-                        <h3 className="font-bold">Kitchen island</h3>
-                        <p className="text-sm text-gray-500">
-                          Add island cabinets to the kitchen calculation.
-                        </p>
-                      </div>
-                      <label className="flex items-center gap-2 text-sm font-semibold">
-                        <input
-                          type="checkbox"
-                          checked={island}
-                          onChange={(event) => setIsland(event.target.checked)}
-                        />
-                        Include island
-                      </label>
-                    </div>
-
-                    {island && (
-                      <div className="mt-4 space-y-3">
-                        {islandCabinets.map((cabinet) =>
-                          renderCabinet(
-                            cabinet,
-                            (updates) => updateIslandCabinet(cabinet.id, updates),
-                            () => removeIslandCabinet(cabinet.id)
-                          )
-                        )}
-                        <div className="flex flex-wrap gap-2">
-                          {(["BC", "DC", "WC", "TC", "Loft"] as CabinetType[]).map(
-                            (type) => (
-                              <button
-                                type="button"
-                                key={type}
-                                onClick={() => addIslandCabinet(type)}
-                                className="rounded-lg border border-gray-300 px-3 py-2 text-xs font-semibold"
-                              >
-                                + Island {type}
-                              </button>
-                            )
-                          )}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="rounded-xl border border-gray-200 bg-white p-6">
-                <h2 className="font-bold">{projectType} dimensions</h2>
-                <p className="mt-2 text-sm text-gray-500">
-                  This project type needs its own fabrication specification. The general cabinet layout is not applied automatically.
-                  Use the construction tab to review the current component schedule.
-                </p>
-              </div>
-            )}
-
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => setActiveTab("construction")}
-                className="rounded-lg bg-red-900 px-5 py-3 text-sm font-semibold text-white"
-              >
-                Review construction
-              </button>
-            </div>
-          </section>
-        )}
-
-        {activeTab === "construction" && (
-          <section className="space-y-5">
-            <div>
-              <h2 className="text-lg font-bold">Cabinet construction schedule</h2>
-              <p className="mt-1 text-sm text-gray-500">
-                Panel sizes are calculated from cabinet dimensions. Current defaults: 18mm carcass and fronts, 4mm back panels.
-              </p>
-            </div>
-
-            <div className="grid gap-3 md:grid-cols-3">
-              <div className="rounded-xl border bg-white p-4">
-                <p className="text-xs text-gray-500">Cabinet units</p>
-                <p className="mt-1 text-2xl font-bold">{allCabinets.reduce((sum, cabinet) => sum + cabinet.quantity, 0)}</p>
-              </div>
-              <div className="rounded-xl border bg-white p-4">
-                <p className="text-xs text-gray-500">Calculated panel pieces</p>
-                <p className="mt-1 text-2xl font-bold">{panels.reduce((sum, panel) => sum + panel.quantity, 0)}</p>
-              </div>
-              <div className="rounded-xl border bg-white p-4">
-                <p className="text-xs text-gray-500">Board groups</p>
-                <p className="mt-1 text-2xl font-bold">{boardGroups.length}</p>
-              </div>
-            </div>
-
-            <div className="overflow-x-auto rounded-xl border border-gray-200 bg-white">
-              <table className="w-full min-w-[750px] text-left text-sm">
-                <thead className="bg-gray-900 text-xs uppercase text-white">
-                  <tr>
-                    <th className="px-4 py-3">Component</th>
-                    <th className="px-4 py-3">Colour</th>
-                    <th className="px-4 py-3">Material</th>
-                    <th className="px-4 py-3">Cut size (cm)</th>
-                    <th className="px-4 py-3">Thickness</th>
-                    <th className="px-4 py-3 text-right">Pieces</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {panels.map((panel, index) => (
-                    <tr key={`${panel.cabinetId}-${index}`} className="border-t">
-                      <td className="px-4 py-3 font-medium">{panel.description}</td>
-                      <td className="px-4 py-3">{panel.colour}</td>
-                      <td className="px-4 py-3">{panel.material}</td>
-                      <td className="px-4 py-3 tabular-nums">
-                        {panel.width.toFixed(1)} × {panel.height.toFixed(1)}
-                      </td>
-                      <td className="px-4 py-3">{panel.thickness} cm</td>
-                      <td className="px-4 py-3 text-right font-semibold">{panel.quantity}</td>
-                    </tr>
-                  ))}
-                  {panels.length === 0 && (
-                    <tr>
-                      <td colSpan={6} className="px-4 py-8 text-center text-gray-500">
-                        Add cabinets to generate a component schedule.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => setActiveTab("materials")}
-                className="rounded-lg bg-red-900 px-5 py-3 text-sm font-semibold text-white"
-              >
-                Continue to materials
-              </button>
-            </div>
-          </section>
-        )}
-
-        {activeTab === "materials" && (
-          <section className="space-y-6">
-            <div className="rounded-xl border border-gray-200 bg-white p-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-lg font-bold">Board consumption and sheet estimates</h2>
-                  <p className="text-sm text-gray-500">
-                    Panels are grouped by material, thickness and colour before packing.
-                  </p>
-                </div>
-                <span className="text-xs text-gray-500">
-                  {catalogueLoading ? "Loading catalogue…" : `${catalogue.length} active catalogue items`}
-                </span>
-              </div>
-
-              <div className="mt-4 space-y-4">
-                {boardGroups.map((group) => (
-                  <div key={group.key} className="rounded-lg border border-gray-200 p-4">
-                    <div className="flex flex-wrap justify-between gap-3">
-                      <div>
-                        <h3 className="font-bold">
-                          {group.material} · {group.colour} · {group.thickness}mm
-                        </h3>
-                        <p className="text-xs text-gray-500">
-                          Sheet: {group.boardSize.width.toFixed(1)} × {group.boardSize.height.toFixed(1)} cm
-                        </p>
-                      </div>
-                      <div className="text-right">
-                        <p className="text-xs text-gray-500">Estimated sheets</p>
-                        <p className="text-xl font-bold">{group.packing.sheets}</p>
-                      </div>
-                    </div>
-
-                    <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-4">
-                      <div className="rounded-lg bg-gray-50 p-3">
-                        <p className="text-xs text-gray-500">Sheet price</p>
-                        <p className="font-bold">{money(group.price)}</p>
-                      </div>
-                      <div className="rounded-lg bg-gray-50 p-3">
-                        <p className="text-xs text-gray-500">Sheet cost</p>
-                        <p className="font-bold">{money(group.price * group.packing.sheets)}</p>
-                      </div>
-                      <div className="rounded-lg bg-gray-50 p-3">
-                        <p className="text-xs text-gray-500">Panel area</p>
-                        <p className="font-bold">
-                          {(group.packing.usedArea / 10000).toFixed(2)} m²
-                        </p>
-                      </div>
-                      <div className="rounded-lg bg-gray-50 p-3">
-                        <p className="text-xs text-gray-500">Unplaced pieces</p>
-                        <p className={`font-bold ${group.packing.unplaced.length ? "text-red-700" : "text-green-700"}`}>
-                          {group.packing.unplaced.length}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-
-                {boardGroups.length === 0 && (
-                  <p className="text-sm text-gray-500">No board panels to calculate yet.</p>
-                )}
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-gray-200 bg-white p-5">
-              <h2 className="text-lg font-bold">Accessories catalogue</h2>
-              <p className="mt-1 text-sm text-gray-500">
-                Prices and units are loaded from your existing Supabase catalogue.
-              </p>
-
-              {catalogueLoading ? (
-                <p className="mt-4 text-sm text-gray-500">Loading catalogue…</p>
-              ) : accessories.length === 0 ? (
-                <p className="mt-4 rounded-lg bg-gray-50 p-4 text-sm text-gray-500">
-                  No active accessories were returned. Add accessories through your existing catalogue management page.
-                </p>
-              ) : (
-                <div className="mt-4 grid gap-3 md:grid-cols-2">
-                  {accessories.map((item) => {
-                    const selected = selectedAccessories.find(
-                      (entry) => entry.id === item.id
-                    );
-
-                    return (
-                      <div key={item.id} className="flex items-center gap-3 rounded-lg border p-3">
-                        {item.signed_image_url ? (
-                          <img
-                            src={item.signed_image_url}
-                            alt={item.material_name}
-                            className="h-14 w-14 rounded-lg object-cover"
-                          />
-                        ) : (
-                          <div className="flex h-14 w-14 items-center justify-center rounded-lg bg-gray-100 text-xs text-gray-400">
-                            KBX
-                          </div>
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-sm font-semibold">{item.material_name}</p>
-                          <p className="text-xs text-gray-500">
-                            {money(item.unit_price)} / {item.unit}
-                          </p>
-                        </div>
-                        <input
-                          type="number"
-                          min="0"
-                          aria-label={`Quantity for ${item.material_name}`}
-                          className="w-20 rounded-lg border border-gray-300 px-2 py-2 text-sm"
-                          value={selected?.quantity ?? 0}
-                          onChange={(event) =>
-                            setAccessoryQuantity(
-                              item.id,
-                              Math.max(0, numberValue(event.target.value))
-                            )
-                          }
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            {isKitchen && (
-              <div className="rounded-xl border border-gray-200 bg-white p-5">
-                <h2 className="font-bold">Kitchen-specific calculations</h2>
-                <p className="mt-1 text-sm text-gray-500">
-                  BC/DC contribute to worktop and L/U profile calculations; BC/DC/TC contribute to skirting and floor-leg calculations.
-                </p>
-                <div className="mt-3 grid gap-3 md:grid-cols-3">
-                  <div className="rounded-lg bg-gray-50 p-3">
-                    <p className="text-xs text-gray-500">Base / drawer cabinet run</p>
-                    <p className="font-bold">
-                      {allCabinets
-                        .filter((cabinet) => cabinet.type === "BC" || cabinet.type === "DC")
-                        .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0)} cm
-                    </p>
-                  </div>
-                  <div className="rounded-lg bg-gray-50 p-3">
-                    <p className="text-xs text-gray-500">Glass-door cabinets</p>
-                    <p className="font-bold">
-                      {allCabinets.reduce((sum, cabinet) => sum + cabinet.glassDoors * cabinet.quantity, 0)}
-                    </p>
-                  </div>
-                  <div className="rounded-lg bg-gray-50 p-3">
-                    <p className="text-xs text-gray-500">Drawer count</p>
-                    <p className="font-bold">
-                      {allCabinets.reduce((sum, cabinet) => sum + cabinet.drawers * cabinet.quantity, 0)}
-                    </p>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => setActiveTab("costing")}
-                className="rounded-lg bg-red-900 px-5 py-3 text-sm font-semibold text-white"
-              >
-                Review costing
-              </button>
-            </div>
-          </section>
-        )}
-
-        {activeTab === "costing" && (
-          <section className="space-y-6">
-            <div className="rounded-xl border border-gray-200 bg-white p-5">
-              <h2 className="text-lg font-bold">Project expenses and adjustments</h2>
-              <p className="mt-1 text-sm text-gray-500">
-                Enter labour, transport, additional services, markup and discount.
-              </p>
-
-              <div className="mt-5 rounded-lg border border-gray-200 bg-gray-50 p-4">
-                <h3 className="font-semibold">Additional LED strip lighting</h3>
-                <p className="mt-1 text-xs text-gray-500">
-                  Use this for LED lighting in areas other than glass-fronted cabinets. Glass-cabinet LED is calculated automatically when glass doors are selected.
-                </p>
-                <div className="mt-3 grid gap-3 md:grid-cols-2">
+            <div className="rounded-xl border border-neutral-200 bg-white p-5 lg:col-span-2">
+              <h2 className="mb-4 text-lg font-bold">
+                Current space configuration
+              </h2>
+              {activeSpace && (
+                <div className="grid gap-4 sm:grid-cols-3">
                   <label>
-                    <span className={labelClass()}>LED strip light from catalogue</span>
+                    <span className={labelClass}>Space name</span>
+                    <input
+                      className={inputClass}
+                      value={activeSpace.name}
+                      onChange={(event) =>
+                        updateSpace(activeSpace.id, (space) => ({
+                          ...space,
+                          name: event.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span className={labelClass}>Project type</span>
                     <select
-                      className={inputClass()}
-                      value={additionalLedItemId}
-                      onChange={(event) => setAdditionalLedItemId(event.target.value)}
+                      className={inputClass}
+                      value={activeSpace.projectType}
+                      onChange={(event) =>
+                        updateSpace(activeSpace.id, (space) => ({
+                          ...space,
+                          projectType: event.target.value as ProjectType,
+                        }))
+                      }
                     >
-                      <option value="">Select LED strip light</option>
-                      {ledStripItems.map((item) => (
-                        <option key={item.id} value={item.id}>
-                          {item.material_name} — {money(item.unit_price)} / {item.unit}
+                      {[
+                        "Kitchen",
+                        "Wardrobe",
+                        "TV Unit",
+                        "Bed",
+                        "Full Interior",
+                      ].map((type) => (
+                        <option key={type} value={type}>
+                          {type}
                         </option>
                       ))}
                     </select>
                   </label>
                   <label>
-                    <span className={labelClass()}>Required LED length (metres)</span>
+                    <span className={labelClass}>Wall / zone reference</span>
                     <input
-                      className={inputClass()}
-                      type="number"
-                      min="0"
-                      step="0.1"
-                      value={additionalLedLength}
-                      onChange={(event) => setAdditionalLedLength(Math.max(0, numberValue(event.target.value)))}
+                      className={inputClass}
+                      value={activeSpace.wallName}
+                      onChange={(event) =>
+                        updateSpace(activeSpace.id, (space) => ({
+                          ...space,
+                          wallName: event.target.value,
+                        }))
+                      }
                     />
                   </label>
                 </div>
-                {additionalLedItemId && (
-                  <p className="mt-2 text-xs text-gray-500">
-                    Selected catalogue price is used. The calculator reads the stock length from the catalogue unit, dimensions or description; if no length is specified, it treats one catalogue unit as one metre.
+              )}
+            </div>
+          </section>
+        )}
+
+        {activeTab === "layout" && activeSpace && (
+          <section className="space-y-5">
+            <div className="rounded-xl border border-neutral-200 bg-white p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-bold">
+                    {activeSpace.name} – cabinet layout
+                  </h2>
+                  <p className="mt-1 text-sm text-neutral-500">
+                    Enter cabinet dimensions in millimetres.
                   </p>
-                )}
-                {ledStripItems.length === 0 && (
-                  <p className="mt-2 text-xs text-amber-700">No active LED strip light item was found in the catalogue. Add or activate one in the materials catalogue first.</p>
-                )}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {(["BC", "DC", "WC", "TC", "Loft"] as CabinetType[]).map(
+                    (type) => (
+                      <button
+                        key={type}
+                        type="button"
+                        onClick={() => addCabinet(type)}
+                        className="rounded-lg border border-neutral-300 px-3 py-2 text-xs font-bold hover:border-red-800 hover:text-red-800"
+                      >
+                        + {type}
+                      </button>
+                    )
+                  )}
+                </div>
               </div>
 
-              <div className="mt-4 grid gap-4 md:grid-cols-3">
-                <label>
-                  <span className={labelClass()}>Labour / installation (GH₵)</span>
-                  <input
-                    className={inputClass()}
-                    type="number"
-                    min="0"
-                    value={labour}
-                    onChange={(event) => setLabour(Math.max(0, numberValue(event.target.value)))}
-                  />
-                </label>
-                <label>
-                  <span className={labelClass()}>Transport (GH₵)</span>
-                  <input
-                    className={inputClass()}
-                    type="number"
-                    min="0"
-                    value={transport}
-                    onChange={(event) => setTransport(Math.max(0, numberValue(event.target.value)))}
-                  />
-                </label>
-                <label>
-                  <span className={labelClass()}>Other services (GH₵)</span>
-                  <input
-                    className={inputClass()}
-                    type="number"
-                    min="0"
-                    value={otherService}
-                    onChange={(event) => setOtherService(Math.max(0, numberValue(event.target.value)))}
-                  />
-                </label>
-                <label>
-                  <span className={labelClass()}>Markup (%)</span>
-                  <input
-                    className={inputClass()}
-                    type="number"
-                    min="0"
-                    value={markupPercent}
-                    onChange={(event) => setMarkupPercent(Math.max(0, numberValue(event.target.value)))}
-                  />
-                </label>
-                <label>
-                  <span className={labelClass()}>Customer discount (%)</span>
-                  <input
-                    className={inputClass()}
-                    type="number"
-                    min="0"
-                    max="100"
-                    value={discountPercent}
+              <div className="mt-5 space-y-4">
+                {activeSpace.cabinets.map((cabinet, index) => (
+                  <div
+                    key={cabinet.id}
+                    className="rounded-xl border border-neutral-200 p-4"
+                  >
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-3">
+                        <span className="rounded-md bg-neutral-900 px-2.5 py-1.5 text-xs font-bold text-white">
+                          {cabinet.type}
+                        </span>
+                        <input
+                          className="max-w-64 border-b border-neutral-300 px-1 py-1 text-sm font-semibold outline-none focus:border-red-800"
+                          value={cabinet.name}
+                          onChange={(event) =>
+                            updateCabinet(activeSpace.id, cabinet.id, {
+                              name: event.target.value,
+                            })
+                          }
+                        />
+                        <span className="text-xs text-neutral-400">
+                          Cabinet {index + 1}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeCabinet(cabinet.id)}
+                        className="text-xs font-semibold text-red-700 hover:underline"
+                      >
+                        Remove
+                      </button>
+                    </div>
+
+                    <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                      {[
+                        ["Width (mm)", "width"],
+                        ["Height (mm)", "height"],
+                        ["Depth (mm)", "depth"],
+                        ["Quantity", "quantity"],
+                        ["Wooden doors", "doors"],
+                        ["Glass doors", "glassDoors"],
+                        ["Drawers", "drawers"],
+                        ["Shelves", "shelves"],
+                      ].map(([label, field]) => (
+                        <label key={field}>
+                          <span className={labelClass}>{label}</span>
+                          <input
+                            className={inputClass}
+                            type="number"
+                            min="0"
+                            value={cabinet[field as keyof Cabinet] as number}
+                            onChange={(event) =>
+                              updateCabinet(activeSpace.id, cabinet.id, {
+                                [field]: numberValue(event.target.value),
+                              })
+                            }
+                          />
+                        </label>
+                      ))}
+                    </div>
+
+                    <div className="mt-4 grid gap-3 sm:grid-cols-3">
+                      <label>
+                        <span className={labelClass}>Drawer rail type</span>
+                        <select
+                          className={inputClass}
+                          value={cabinet.drawerRail}
+                          onChange={(event) =>
+                            updateCabinet(activeSpace.id, cabinet.id, {
+                              drawerRail: event.target.value as
+                                | "standard"
+                                | "push",
+                            })
+                          }
+                        >
+                          <option value="standard">Standard undermount</option>
+                          <option value="push">Push-to-open rail</option>
+                        </select>
+                      </label>
+                      <label>
+                        <span className={labelClass}>Carcass board</span>
+                        <select
+                          className={inputClass}
+                          value={cabinet.materialId || activeSpace.carcassMaterialId}
+                          onChange={(event) =>
+                            updateCabinet(activeSpace.id, cabinet.id, {
+                              materialId: event.target.value,
+                            })
+                          }
+                        >
+                          <option value="">Use space default</option>
+                          {boardItems18.map((item) => (
+                            <option key={item.id} value={item.id}>
+                              {itemName(item)} – {money(itemPrice(item))}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        <span className={labelClass}>Door / front board</span>
+                        <select
+                          className={inputClass}
+                          value={cabinet.doorMaterialId || activeSpace.doorMaterialId}
+                          onChange={(event) =>
+                            updateCabinet(activeSpace.id, cabinet.id, {
+                              doorMaterialId: event.target.value,
+                            })
+                          }
+                        >
+                          <option value="">Use space default</option>
+                          {boardItems18.map((item) => (
+                            <option key={item.id} value={item.id}>
+                              {itemName(item)} – {money(itemPrice(item))}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        <span className={labelClass}>Back panel</span>
+                        <select
+                          className={inputClass}
+                          value={cabinet.backMaterialId || activeSpace.backMaterialId}
+                          onChange={(event) =>
+                            updateCabinet(activeSpace.id, cabinet.id, {
+                              backMaterialId: event.target.value,
+                            })
+                          }
+                        >
+                          <option value="">Use space default</option>
+                          {backItems4.map((item) => (
+                            <option key={item.id} value={item.id}>
+                              {itemName(item)} – {money(itemPrice(item))}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+                ))}
+
+                {activeSpace.cabinets.length === 0 && (
+                  <p className="rounded-lg bg-neutral-50 p-6 text-center text-sm text-neutral-500">
+                    No cabinets added to this space yet.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-neutral-200 bg-white p-5">
+              <h3 className="font-bold">Worktop and space notes</h3>
+              <label className="mt-3 flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={activeSpace.includeWorktop}
+                  onChange={(event) =>
+                    updateSpace(activeSpace.id, (space) => ({
+                      ...space,
+                      includeWorktop: event.target.checked,
+                    }))
+                  }
+                />
+                Include stone worktop for this space
+              </label>
+              <label className="mt-4 block">
+                <span className={labelClass}>Space-specific notes</span>
+                <textarea
+                  className={inputClass}
+                  rows={3}
+                  value={activeSpace.notes}
+                  onChange={(event) =>
+                    updateSpace(activeSpace.id, (space) => ({
+                      ...space,
+                      notes: event.target.value,
+                    }))
+                  }
+                  placeholder="Special dimensions, installation notes or scope..."
+                />
+              </label>
+            </div>
+          </section>
+        )}
+
+        {activeTab === "materials" && activeSpace && (
+          <section className="grid gap-5 lg:grid-cols-2">
+            <div className="rounded-xl border border-neutral-200 bg-white p-5">
+              <h2 className="mb-4 text-lg font-bold">
+                Default materials – {activeSpace.name}
+              </h2>
+              {catalogueLoading && (
+                <p className="mb-3 text-sm text-neutral-500">
+                  Loading material catalogue…
+                </p>
+              )}
+              <div className="space-y-4">
+                <label className="block">
+                  <span className={labelClass}>18mm carcass board</span>
+                  <select
+                    className={inputClass}
+                    value={activeSpace.carcassMaterialId}
                     onChange={(event) =>
-                      setDiscountPercent(
-                        Math.min(100, Math.max(0, numberValue(event.target.value)))
-                      )
+                      updateSpace(activeSpace.id, (space) => ({
+                        ...space,
+                        carcassMaterialId: event.target.value,
+                      }))
+                    }
+                  >
+                    <option value="">Select carcass material</option>
+                    {boardItems18.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {itemName(item)} – {money(itemPrice(item))}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className={labelClass}>18mm door / drawer front board</span>
+                  <select
+                    className={inputClass}
+                    value={activeSpace.doorMaterialId}
+                    onChange={(event) =>
+                      updateSpace(activeSpace.id, (space) => ({
+                        ...space,
+                        doorMaterialId: event.target.value,
+                      }))
+                    }
+                  >
+                    <option value="">Select door material</option>
+                    {boardItems18.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {itemName(item)} – {money(itemPrice(item))}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className={labelClass}>4mm back panel</span>
+                  <select
+                    className={inputClass}
+                    value={activeSpace.backMaterialId}
+                    onChange={(event) =>
+                      updateSpace(activeSpace.id, (space) => ({
+                        ...space,
+                        backMaterialId: event.target.value,
+                      }))
+                    }
+                  >
+                    <option value="">Select back panel</option>
+                    {backItems4.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {itemName(item)} – {money(itemPrice(item))}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-neutral-200 bg-white p-5">
+              <h2 className="mb-2 text-lg font-bold">
+                Accessories – {activeSpace.name}
+              </h2>
+              <p className="mb-4 text-xs text-neutral-500">
+                Select only the accessories required for this space. Quantities
+                are added to the quotation separately.
+              </p>
+
+              {accessoryItems.length === 0 ? (
+                <p className="rounded-lg bg-neutral-50 p-4 text-sm text-neutral-500">
+                  No accessory items were found in the active catalogue.
+                </p>
+              ) : (
+                <div className="max-h-[520px] space-y-2 overflow-y-auto pr-1">
+                  {accessoryItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-center justify-between gap-3 rounded-lg border border-neutral-200 p-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold">
+                          {itemName(item)}
+                        </p>
+                        <p className="text-xs text-neutral-500">
+                          {money(itemPrice(item))} / {item.unit || "item"}
+                        </p>
+                      </div>
+                      <input
+                        className={`${inputClass} max-w-24 text-right`}
+                        type="number"
+                        min="0"
+                        value={activeSpace.accessories[item.id] || 0}
+                        onChange={(event) =>
+                          updateAccessoryQuantity(
+                            activeSpace.id,
+                            item.id,
+                            numberValue(event.target.value)
+                          )
+                        }
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-neutral-200 bg-white p-5 lg:col-span-2">
+              <h2 className="mb-4 text-lg font-bold">Lighting options</h2>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label>
+                  <span className={labelClass}>LED product</span>
+                  <select
+                    className={inputClass}
+                    value={ledItemId}
+                    onChange={(event) => setLedItemId(event.target.value)}
+                  >
+                    <option value="">Select LED product</option>
+                    {ledItems.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {itemName(item)} – {money(itemPrice(item))}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <span className={labelClass}>Additional LED length (metres)</span>
+                  <input
+                    className={inputClass}
+                    type="number"
+                    min="0"
+                    value={additionalLedLength}
+                    onChange={(event) =>
+                      setAdditionalLedLength(numberValue(event.target.value))
                     }
                   />
                 </label>
               </div>
             </div>
+          </section>
+        )}
 
-            <div className="overflow-x-auto rounded-xl border border-gray-200 bg-white">
-              <div className="border-b p-5">
-                <h2 className="font-bold">Detailed internal costing</h2>
-                <p className="mt-1 text-xs text-gray-500">
-                  This breakdown is for KBX internal use.
-                </p>
-              </div>
-
-              <table className="w-full min-w-[700px] text-left text-sm">
-                <thead className="bg-gray-900 text-xs uppercase text-white">
-                  <tr>
-                    <th className="px-4 py-3">Description</th>
-                    <th className="px-4 py-3">Group</th>
-                    <th className="px-4 py-3 text-right">Quantity</th>
-                    <th className="px-4 py-3 text-right">Unit price</th>
-                    <th className="px-4 py-3 text-right">Total</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {costing.lines.map((line) => (
-                    <tr key={line.id} className="border-t">
-                      <td className="px-4 py-3 font-medium">{line.description}</td>
-                      <td className="px-4 py-3 capitalize text-gray-500">{line.group}</td>
-                      <td className="px-4 py-3 text-right">{line.quantity} {line.unit}</td>
-                      <td className="px-4 py-3 text-right">{money(line.unitPrice)}</td>
-                      <td className="px-4 py-3 text-right font-semibold">
-                        {money(line.quantity * line.unitPrice)}
-                      </td>
-                    </tr>
-                  ))}
-                  {costing.lines.length === 0 && (
-                    <tr>
-                      <td colSpan={5} className="px-4 py-8 text-center text-gray-500">
-                        No costing lines have been generated.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
+        {activeTab === "costing" && (
+          <section className="space-y-5">
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <label className="rounded-xl border border-neutral-200 bg-white p-4">
+                <span className={labelClass}>Labour and installation (GH₵)</span>
+                <input
+                  className={inputClass}
+                  type="number"
+                  min="0"
+                  value={labour}
+                  onChange={(event) => setLabour(numberValue(event.target.value))}
+                />
+              </label>
+              <label className="rounded-xl border border-neutral-200 bg-white p-4">
+                <span className={labelClass}>Transport (GH₵)</span>
+                <input
+                  className={inputClass}
+                  type="number"
+                  min="0"
+                  value={transport}
+                  onChange={(event) =>
+                    setTransport(numberValue(event.target.value))
+                  }
+                />
+              </label>
+              <label className="rounded-xl border border-neutral-200 bg-white p-4">
+                <span className={labelClass}>Other services (GH₵)</span>
+                <input
+                  className={inputClass}
+                  type="number"
+                  min="0"
+                  value={otherService}
+                  onChange={(event) =>
+                    setOtherService(numberValue(event.target.value))
+                  }
+                />
+              </label>
+              <label className="rounded-xl border border-neutral-200 bg-white p-4">
+                <span className={labelClass}>Markup (%) – internal only</span>
+                <input
+                  className={inputClass}
+                  type="number"
+                  min="0"
+                  value={markupPercent}
+                  onChange={(event) =>
+                    setMarkupPercent(numberValue(event.target.value))
+                  }
+                />
+              </label>
             </div>
 
-            <div className="rounded-xl border border-gray-200 bg-white p-5">
-              <h2 className="mb-4 font-bold">Cost summary</h2>
-              <div className="space-y-3 text-sm">
-                {[
-                  ["Project materials, hardware and processing", costing.mainProjectCost],
-                  ["Accessories", costing.accessoryTotal],
-                  ["Markup (applied to project subtotal)", costing.markup],
-                  ["Discount (applied before labour and expenses)", -costing.discount],
-                  ["Labour / installation", costing.labourTotal],
-                  ["Transport", costing.transportTotal],
-                  ["Other services and expenses", costing.serviceTotal],
-                ].map(([label, value]) => (
-                  <div key={String(label)} className="flex justify-between gap-4">
-                    <span className="text-gray-600">{label}</span>
-                    <span className="font-semibold tabular-nums">
-                      {money(Number(value))}
-                    </span>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="rounded-xl border border-neutral-200 bg-white p-4">
+                <span className={labelClass}>Discount (%)</span>
+                <input
+                  className={inputClass}
+                  type="number"
+                  min="0"
+                  max="100"
+                  value={discountPercent}
+                  onChange={(event) =>
+                    setDiscountPercent(numberValue(event.target.value))
+                  }
+                />
+              </label>
+              <label className="rounded-xl border border-neutral-200 bg-white p-4">
+                <span className={labelClass}>Stone worktop calculation</span>
+                <span className="flex items-center gap-2 pt-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={includeStone}
+                    onChange={(event) => setIncludeStone(event.target.checked)}
+                  />
+                  Include stone worktop where enabled in the space
+                </span>
+              </label>
+            </div>
+
+            <div className="rounded-xl border border-neutral-200 bg-white p-5">
+              <h2 className="mb-4 text-lg font-bold">Internal costing summary</h2>
+              <div className="space-y-6">
+                {calculations.map((calculation) => (
+                  <div key={calculation.space.id}>
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="font-bold">{calculation.space.name}</h3>
+                      <span className="text-sm font-bold">
+                        {money(calculation.grandTotal)}
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[650px] text-left text-sm">
+                        <thead className="bg-neutral-100 text-xs uppercase text-neutral-500">
+                          <tr>
+                            <th className="px-3 py-2">Description</th>
+                            <th className="px-3 py-2 text-right">Qty</th>
+                            <th className="px-3 py-2 text-right">Unit cost</th>
+                            <th className="px-3 py-2 text-right">Total</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {calculation.lines.map((line) => (
+                            <tr key={line.id} className="border-b border-neutral-100">
+                              <td className="px-3 py-2">
+                                <p className="font-medium">{line.description}</p>
+                                <p className="text-xs text-neutral-400">
+                                  {line.group}
+                                  {line.dimensions ? ` · ${line.dimensions}` : ""}
+                                </p>
+                              </td>
+                              <td className="px-3 py-2 text-right">{line.quantity}</td>
+                              <td className="px-3 py-2 text-right">
+                                {money(line.unitPrice)}
+                              </td>
+                              <td className="px-3 py-2 text-right font-semibold">
+                                {money(line.quantity * line.unitPrice)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <div className="mt-3 grid gap-2 rounded-lg bg-neutral-50 p-3 text-sm sm:grid-cols-2">
+                      <p>
+                        Main materials, fabrication & hardware:{" "}
+                        <strong>{money(calculation.mainProjectCost)}</strong>
+                      </p>
+                      <p>
+                        Selected accessories:{" "}
+                        <strong>{money(calculation.accessoryTotal)}</strong>
+                      </p>
+                      <p>
+                        Labour: <strong>{money(calculation.labourTotal)}</strong>
+                      </p>
+                      <p>
+                        Transport:{" "}
+                        <strong>{money(calculation.transportTotal)}</strong>
+                      </p>
+                      <p>
+                        Other services:{" "}
+                        <strong>{money(calculation.serviceTotal)}</strong>
+                      </p>
+                      <p>
+                        Markup (internal):{" "}
+                        <strong>{money(calculation.markup)}</strong>
+                      </p>
+                      <p>
+                        Discount: <strong>{money(calculation.discount)}</strong>
+                      </p>
+                      <p className="text-base">
+                        Space total:{" "}
+                        <strong>{money(calculation.grandTotal)}</strong>
+                      </p>
+                    </div>
                   </div>
                 ))}
-                <div className="border-t pt-4">
-                  <div className="flex items-center justify-between gap-4 text-lg font-bold">
-                    <span>Final quotation value</span>
-                    <span className="text-red-900">{money(costing.grandTotal)}</span>
-                  </div>
-                </div>
               </div>
             </div>
 
-            <div className="flex flex-wrap justify-end gap-3">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleInternalPdf()}
-                className="rounded-lg border border-gray-300 bg-white px-5 py-3 text-sm font-semibold disabled:opacity-50"
-              >
-                {busy ? "Generating…" : "Download internal costing PDF"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab("quotation")}
-                className="rounded-lg bg-red-900 px-5 py-3 text-sm font-semibold text-white"
-              >
-                Prepare customer quotation
-              </button>
+            <div className="rounded-xl bg-neutral-900 p-5 text-white">
+              <h3 className="font-bold">Combined internal costing</h3>
+              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <p className="text-xs text-neutral-400">Main project cost</p>
+                  <p className="mt-1 text-lg font-bold">
+                    {money(totals.mainProjectCost)}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs text-neutral-400">Accessories</p>
+                  <p className="mt-1 text-lg font-bold">
+                    {money(totals.accessoryTotal)}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs text-neutral-400">Markup (internal)</p>
+                  <p className="mt-1 text-lg font-bold">
+                    {money(totals.markup)}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs text-neutral-400">Final total</p>
+                  <p className="mt-1 text-xl font-bold">
+                    {money(totals.grandTotal)}
+                  </p>
+                </div>
+              </div>
             </div>
           </section>
         )}
 
         {activeTab === "quotation" && (
-          <section className="space-y-6">
-            <div className="rounded-xl border border-gray-200 bg-white p-5">
-              <h2 className="text-lg font-bold">Customer quotation</h2>
-              <p className="mt-1 text-sm text-gray-500">
-                Customer-facing pricing groups fabrication and installation costs. Internal board costs, hardware purchase costs and markup are not itemised.
-              </p>
+          <section className="space-y-5">
+            <div className="rounded-xl border border-neutral-200 bg-white p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-[0.2em] text-red-800">
+                    KBX Spatial Atelier
+                  </p>
+                  <h2 className="mt-2 text-xl font-bold">
+                    Customer quotation preview
+                  </h2>
+                  <p className="mt-1 text-sm text-neutral-500">
+                    {quotationNumber} · {issueDate}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => generatePdf("customer")}
+                  disabled={busy}
+                  className="rounded-lg bg-red-800 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-900 disabled:opacity-50"
+                >
+                  Generate final quotation PDF
+                </button>
+              </div>
 
-              <div className="mt-5 space-y-3">
-                {[
-                  { label: "Materials, fabrication and hardware", amount: costing.mainProjectCost },
-                  { label: "Selected accessories", amount: costing.accessoryTotal },
-                  { label: "Project markup", amount: costing.markup },
-                  { label: `Discount (${discountPercent}%)`, amount: -costing.discount },
-                  { label: "Labour and installation", amount: costing.labourTotal },
-                  { label: "Transport", amount: costing.transportTotal },
-                  { label: "Other services and expenses", amount: costing.serviceTotal },
-                ].map((row) => (
-                  <div
-                    key={row.label}
-                    className="flex justify-between gap-4 border-b border-gray-100 pb-3"
-                  >
-                    <span className="text-sm text-gray-600">{row.label}</span>
-                    <span className="font-semibold">{money(row.amount)}</span>
+              <div className="mt-5 grid gap-3 border-y border-neutral-200 py-4 sm:grid-cols-2">
+                <div>
+                  <p className="text-xs uppercase text-neutral-500">Prepared for</p>
+                  <p className="font-semibold">{clientName || "Client name"}</p>
+                  <p className="text-sm text-neutral-600">{clientPhone}</p>
+                  <p className="text-sm text-neutral-600">{clientEmail}</p>
+                </div>
+                <div>
+                  <p className="text-xs uppercase text-neutral-500">Project</p>
+                  <p className="font-semibold">{projectName || "Project name"}</p>
+                  <p className="text-sm text-neutral-600">{projectLocation}</p>
+                  <p className="text-sm text-neutral-600">
+                    {spaces.map((space) => space.name).join(" · ")}
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-5 space-y-5">
+                {calculations.map((calculation) => (
+                  <div key={calculation.space.id}>
+                    <h3 className="mb-2 font-bold">{calculation.space.name}</h3>
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[600px] text-left text-sm">
+                        <thead className="bg-neutral-100 text-xs uppercase text-neutral-500">
+                          <tr>
+                            <th className="px-3 py-2">Description</th>
+                            <th className="px-3 py-2 text-right">Qty</th>
+                            <th className="px-3 py-2 text-right">Amount</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {calculation.lines.map((line) => (
+                            <tr key={line.id} className="border-b border-neutral-100">
+                              <td className="px-3 py-2">{line.description}</td>
+                              <td className="px-3 py-2 text-right">
+                                {line.quantity} {line.unit}
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                {money(line.quantity * line.unitPrice)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 ))}
-                <div className="flex justify-between gap-4 border-t pt-4 text-xl font-bold">
-                  <span>Total quotation</span>
-                  <span className="text-red-900">{money(costing.grandTotal)}</span>
+              </div>
+
+              <div className="ml-auto mt-6 max-w-md space-y-3 border-t border-neutral-300 pt-4">
+                <div className="flex justify-between text-sm">
+                  <span>Materials, fabrication and hardware</span>
+                  <strong>{money(totals.mainProjectCost)}</strong>
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span>Selected accessories</span>
+                  <strong>{money(totals.accessoryTotal)}</strong>
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span>Labour and installation</span>
+                  <strong>{money(totals.labourTotal)}</strong>
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span>Transport</span>
+                  <strong>{money(totals.transportTotal)}</strong>
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span>Other services</span>
+                  <strong>{money(totals.serviceTotal)}</strong>
+                </div>
+                {totals.discount > 0 && (
+                  <div className="flex justify-between text-sm">
+                    <span>Discount</span>
+                    <strong>- {money(totals.discount)}</strong>
+                  </div>
+                )}
+                <div className="flex justify-between border-t border-neutral-300 pt-3 text-lg font-bold">
+                  <span>Grand total</span>
+                  <span>{money(totals.grandTotal)}</span>
+                </div>
+              </div>
+
+              {notes && (
+                <div className="mt-6 rounded-lg bg-neutral-50 p-4">
+                  <h3 className="text-sm font-bold">Quotation notes</h3>
+                  <p className="mt-1 whitespace-pre-wrap text-sm text-neutral-600">
+                    {notes}
+                  </p>
+                </div>
+              )}
+
+              <div className="mt-6 grid gap-4 border-t border-neutral-200 pt-4 sm:grid-cols-2">
+                <div>
+                  <p className="text-xs uppercase text-neutral-500">
+                    Expected commencement
+                  </p>
+                  <p className="text-sm font-semibold">
+                    {commencement || "To be agreed"}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs uppercase text-neutral-500">
+                    Estimated duration
+                  </p>
+                  <p className="text-sm font-semibold">
+                    {duration || "To be agreed"}
+                  </p>
                 </div>
               </div>
             </div>
 
-            <div className="rounded-xl border border-gray-200 bg-white p-5">
-              <h3 className="font-bold">Quotation notes and schedule</h3>
-              <div className="mt-4 grid gap-4 md:grid-cols-2">
-                <label>
-                  <span className={labelClass()}>Project commencement</span>
-                  <input
-                    className={inputClass()}
-                    value={commencement}
-                    onChange={(event) => setCommencement(event.target.value)}
-                    placeholder="To be agreed"
-                  />
-                </label>
-                <label>
-                  <span className={labelClass()}>Project duration</span>
-                  <input
-                    className={inputClass()}
-                    value={duration}
-                    onChange={(event) => setDuration(event.target.value)}
-                    placeholder="e.g. 3 weeks"
-                  />
-                </label>
-                <label className="md:col-span-2">
-                  <span className={labelClass()}>Additional notes</span>
-                  <textarea
-                    className={inputClass()}
-                    rows={4}
-                    value={notes}
-                    onChange={(event) => setNotes(event.target.value)}
-                    placeholder="Add project-specific terms, specifications or notes."
-                  />
-                </label>
+            <div className="rounded-xl border border-neutral-200 bg-white p-5">
+              <h3 className="font-bold">PDF documents</h3>
+              <p className="mt-1 text-sm text-neutral-500">
+                The internal PDF contains the detailed costing and markup.
+                The customer PDF is the client-facing quotation.
+              </p>
+              <div className="mt-4 flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  onClick={() => generatePdf("internal")}
+                  disabled={busy}
+                  className="rounded-lg border border-neutral-400 px-4 py-2.5 text-sm font-semibold hover:bg-neutral-50 disabled:opacity-50"
+                >
+                  Generate internal costing PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => generatePdf("customer")}
+                  disabled={busy}
+                  className="rounded-lg bg-neutral-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-black disabled:opacity-50"
+                >
+                  Generate customer quotation PDF
+                </button>
               </div>
-            </div>
-
-            <div className="flex flex-wrap justify-end gap-3">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleInternalPdf()}
-                className="rounded-lg border border-gray-300 bg-white px-5 py-3 text-sm font-semibold disabled:opacity-50"
-              >
-                Internal costing PDF
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleCustomerPdf()}
-                className="rounded-lg bg-red-900 px-5 py-3 text-sm font-semibold text-white disabled:opacity-50"
-              >
-                {busy ? "Generating…" : "Generate customer quotation PDF"}
-              </button>
             </div>
           </section>
         )}
