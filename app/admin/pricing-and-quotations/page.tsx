@@ -644,18 +644,24 @@ export default function PricingAndQuotationsPage() {
       );
     });
 
-    // Cutting, edging and grooving are each charged per sheet.
+    // Cutting and grooving are charged per board. Edging is charged per metre.
     const totalSheets = boardGroups.reduce(
       (sum, group) => sum + group.packing.sheets,
       0
     );
 
     const cutting = findItem(catalogue, ["cutting"], 20);
-    const edging = findItem(catalogue, ["edging"], 20);
-    const grooving = findItem(catalogue, ["grooving"], 20);
+    const edging = findItem(catalogue, ["edging"], 8);
+    const grooving = findItem(catalogue, ["grooving"], 10);
 
     addLine("cutting", "Board cutting", totalSheets, "sheet", cutting.price, "processing");
-    addLine("edging", "Board edging allowance", totalSheets, "sheet", edging.price, "processing");
+    // Provisional upper-bound: full perimeter of every cut panel. Confirm exposed-edge
+    // rules before treating this as the final production edging quantity.
+    const edgingMetres = panels.reduce(
+      (sum, panel) => sum + (2 * (panel.width + panel.height) * panel.quantity) / 100,
+      0
+    );
+    addLine("edging", "Board edging — full panel perimeter estimate", Number(edgingMetres.toFixed(2)), "metre", edging.price, "processing");
     addLine("grooving", "Board grooving allowance", totalSheets, "sheet", grooving.price, "processing");
 
     if (isKitchen) {
@@ -663,24 +669,29 @@ export default function PricingAndQuotationsPage() {
         .filter((cabinet) => cabinet.type === "BC" || cabinet.type === "DC")
         .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
 
-      const baseDepth = 60;
-      const worktopArea = (baseWidth * baseDepth) / 10000;
-      const worktop = findItem(catalogue, ["worktop", "stone"], 0);
-
+      // Stone stock is approximately 180 x 280 cm. At 60 cm depth, one
+      // sheet yields three 60 x 280 cm strips. Count whole sheets, not m².
+      const stone = findItem(catalogue, ["worktop", "stone"], 3500);
+      const stoneStrips = Math.ceil(baseWidth / 280);
+      const stoneSheets = Math.ceil(stoneStrips / 3);
       addLine(
         "worktop",
-        "Kitchen worktop / stone",
-        Number(worktopArea.toFixed(2)),
-        "m²",
-        worktop.price,
-        "worktop"
+        "Kitchen worktop / stone (180 x 280 cm sheet)",
+        stoneSheets,
+        "sheet",
+        stone.price,
+        "worktop",
+        "60 cm depth; 3 strips per sheet"
       );
 
+      const floorRunWidth = allCabinets
+        .filter((cabinet) => cabinet.type === "BC" || cabinet.type === "DC" || cabinet.type === "TC")
+        .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
       const skirting = findItem(catalogue, ["skirting"], 120);
-      const skirtingLength = Math.ceil(baseWidth / 300);
+      const skirtingLength = Math.ceil(floorRunWidth / 300);
       addLine(
         "skirting",
-        "Kitchen skirting",
+        "Kitchen skirting (BC + DC + TC, including island)",
         skirtingLength,
         "3m length",
         skirting.price,
@@ -701,19 +712,23 @@ export default function PricingAndQuotationsPage() {
       addLine("c-profile", "Aluminium C profile handle", cBars, "3m length", cProfile.price, "hardware");
     }
 
-    // Hinges: two packs per wooden door, as requested.
-    const woodenDoorCount = allCabinets.reduce(
+    // One pack is a pair of hinges. BC/DC/UC/Loft use one pair per door;
+    // TC uses two pairs per door. Glass doors are included in the door count.
+    const totalDoorHingePacks = allCabinets.reduce(
       (sum, cabinet) =>
-        sum +
-        Math.max(0, cabinet.doors - cabinet.glassDoors) * cabinet.quantity,
+        sum + cabinet.doors * cabinet.quantity * (cabinet.type === "TC" ? 2 : 1),
+      0
+    );
+    const woodenDoorCount = allCabinets.reduce(
+      (sum, cabinet) => sum + Math.max(0, cabinet.doors - cabinet.glassDoors) * cabinet.quantity,
       0
     );
 
     const hinge = findItem(catalogue, ["hinge"], 50);
     addLine(
       "hinges",
-      "Cabinet door hinges (2 packs per door)",
-      woodenDoorCount * 2,
+      "Cabinet door hinges (one pair per standard door; two pairs per TC door)",
+      totalDoorHingePacks,
       "pack",
       hinge.price,
       "hardware"
@@ -742,12 +757,12 @@ export default function PricingAndQuotationsPage() {
     const pins = findItem(catalogue, ["shelf pins"], 1);
     addLine("shelf-pins", "Shelf pins", shelfCount * 4, "piece", pins.price, "hardware");
 
-    const baseCount = allCabinets
-      .filter((cabinet) => cabinet.type === "BC" || cabinet.type === "DC")
+    const floorCabinetCount = allCabinets
+      .filter((cabinet) => cabinet.type === "BC" || cabinet.type === "DC" || cabinet.type === "TC")
       .reduce((sum, cabinet) => sum + cabinet.quantity, 0);
 
     const legs = findItem(catalogue, ["cabinet legs"], 50);
-    addLine("legs", "Cabinet legs", baseCount * 2, "set of 4", legs.price, "hardware");
+    addLine("legs", "Cabinet legs (one set of four per floor-standing cabinet)", floorCabinetCount, "set of 4", legs.price, "hardware");
 
     const glassDoorCount = allCabinets.reduce(
       (sum, cabinet) => sum + cabinet.glassDoors * cabinet.quantity,
@@ -760,53 +775,65 @@ export default function PricingAndQuotationsPage() {
     );
 
     if (glassDoorCount > 0) {
-      const glass = findItem(catalogue, ["glass 40", "40x280"], 350);
-      const glassArea = allCabinets.reduce((sum, cabinet) => {
-        const doorWidth = cabinet.width / Math.max(1, cabinet.doors || 1);
-        return (
-          sum +
-          doorWidth *
-            cabinet.height *
-            cabinet.glassDoors *
-            cabinet.quantity
-        );
-      }, 0) / 10000;
-
-      const sheetArea = (40 * 280) / 10000;
-      const glassSheets = Math.ceil(glassArea / sheetArea);
-
+      // Glass stock is 40 x 240 cm. Each door panel is split into pieces no
+      // taller than 240 cm, then packed against the actual stock dimensions.
+      const glass = findItem(catalogue, ["glass 40", "40x240", "40 x 240"], 350);
+      const glassParts: Panel[] = [];
+      for (const cabinet of allCabinets) {
+        if (cabinet.glassDoors <= 0 || cabinet.doors <= 0) continue;
+        const doorWidth = cabinet.width / cabinet.doors;
+        for (let door = 0; door < cabinet.glassDoors * cabinet.quantity; door++) {
+          let remainingWidth = doorWidth;
+          while (remainingWidth > 0) {
+            const partWidth = Math.min(40, remainingWidth);
+            let remainingHeight = cabinet.height;
+            while (remainingHeight > 0) {
+              const partHeight = Math.min(240, remainingHeight);
+              const part = makePanel(
+                "Glass door panel section", partWidth, partHeight, 0,
+                "Clear", "Glass", 1, cabinet.id
+              );
+              if (part) glassParts.push(part);
+              remainingHeight -= partHeight;
+            }
+            remainingWidth -= partWidth;
+          }
+        }
+      }
+      const glassPacking = packPanels(glassParts, 40, 240);
       addLine(
         "glass-doors",
-        "Glass for cabinet doors",
-        glassSheets,
-        "40 x 280 cm sheet",
+        "Glass for cabinet doors (40 x 240 cm stock; cut and nested by panel size)",
+        glassPacking.sheets,
+        "40 x 240 cm sheet",
         glass.price,
         "glass"
       );
 
       const profile = findItem(catalogue, ["glass profile with handle 3m"], 260);
+      // Frame the cabinet perimeter once per glass-fronted cabinet, not each door.
       const profileLength = allCabinets.reduce((sum, cabinet) => {
-        const doorWidth = cabinet.width / Math.max(1, cabinet.doors || 1);
-        return (
-          sum +
-          (2 * (doorWidth + cabinet.height) * cabinet.glassDoors * cabinet.quantity)
-        );
+        if (cabinet.glassDoors <= 0) return sum;
+        return sum + 2 * (cabinet.width + cabinet.height) * cabinet.quantity;
       }, 0);
-
       addLine(
         "glass-profile",
-        "Glass door aluminium frame profile",
+        "Glass cabinet perimeter frame profile",
         Math.ceil(profileLength / 300),
         "3m length",
         profile.price,
         "glass-profile"
       );
 
-      const light = findItem(catalogue, ["light strip"], 75);
+      const glassCabinetCount = allCabinets.reduce(
+        (sum, cabinet) => sum + (cabinet.glassDoors > 0 ? cabinet.quantity : 0),
+        0
+      );
+      const light = findItem(catalogue, ["light strip", "led strip"], 75);
       addLine(
         "glass-led",
-        "Glass cabinet strip lighting",
-        glassDoorCount,
+        "LED lighting for glass-fronted cabinets",
+        glassCabinetCount,
         "strip",
         light.price,
         "hardware"
@@ -814,7 +841,7 @@ export default function PricingAndQuotationsPage() {
     }
 
     if (glassShelfCount > 0) {
-      const glass = findItem(catalogue, ["glass 40", "40x280"], 350);
+      const glass = findItem(catalogue, ["glass 40", "40x240", "40 x 240"], 350);
       const glassShelfArea = allCabinets.reduce(
         (sum, cabinet) =>
           sum +
@@ -1940,7 +1967,7 @@ export default function PricingAndQuotationsPage() {
               <div className="rounded-xl border border-gray-200 bg-white p-5">
                 <h2 className="font-bold">Kitchen-specific calculations</h2>
                 <p className="mt-1 text-sm text-gray-500">
-                  Base cabinets and island base cabinets contribute to worktop, skirting and profile calculations.
+                  BC/DC contribute to worktop and L/C profile calculations; BC/DC/TC contribute to skirting and floor-leg calculations.
                 </p>
                 <div className="mt-3 grid gap-3 md:grid-cols-3">
                   <div className="rounded-lg bg-gray-50 p-3">
