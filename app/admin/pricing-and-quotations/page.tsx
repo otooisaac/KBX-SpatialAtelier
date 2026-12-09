@@ -16,7 +16,7 @@ type ProjectType =
   | "Bed"
   | "Full Interior";
 
-type CabinetType = "BC" | "DC" | "UC" | "TC" | "Loft";
+type CabinetType = "BC" | "DC" | "WC" | "TC" | "Loft";
 
 type CatalogueItem = {
   id: string;
@@ -48,6 +48,9 @@ type Cabinet = {
   glassShelves: number;
   doorColour: string;
   carcassColour: string;
+  carcassMaterialId: string;
+  doorMaterialId: string;
+  backMaterialId: string;
 };
 
 type Wall = {
@@ -71,6 +74,7 @@ type Panel = {
   material: string;
   quantity: number;
   cabinetId: string;
+  catalogueItemId?: string;
 };
 
 const CATALOGUE_API = "/api/admin/cabinetry-materials";
@@ -96,8 +100,8 @@ const defaultCabinet = (type: CabinetType): Cabinet => ({
   type,
   width: type === "BC" ? 60 : type === "DC" ? 60 : 60,
   height:
-    type === "BC" ? 76 : type === "UC" ? 70 : type === "TC" ? 220 : 60,
-  depth: type === "BC" ? 60 : type === "UC" ? 35 : 60,
+    type === "BC" ? 76 : type === "WC" ? 70 : type === "TC" ? 220 : 60,
+  depth: type === "BC" ? 60 : type === "WC" ? 35 : 60,
   quantity: 1,
   doors: type === "DC" ? 0 : 2,
   glassDoors: 0,
@@ -106,6 +110,9 @@ const defaultCabinet = (type: CabinetType): Cabinet => ({
   glassShelves: 0,
   doorColour: "White",
   carcassColour: "White",
+  carcassMaterialId: "",
+  doorMaterialId: "",
+  backMaterialId: "",
 });
 
 const defaultWall = (name: string): Wall => ({
@@ -430,34 +437,66 @@ export default function PricingAndQuotationsPage() {
     return island ? [...wallCabinets, ...islandCabinets] : wallCabinets;
   }, [walls, island, islandCabinets]);
 
+  const boardMaterials18 = useMemo(
+    () => catalogue.filter((item) => {
+      const name = item.material_name.toLowerCase();
+      const thickness = String(item.thickness || "").toLowerCase();
+      return (name.includes("chipboard") || name.includes("laminated board")) &&
+        (thickness.includes("18") || name.includes("18mm"));
+    }),
+    [catalogue]
+  );
+  const backMaterials4 = useMemo(
+    () => catalogue.filter((item) => {
+      const name = item.material_name.toLowerCase();
+      const thickness = String(item.thickness || "").toLowerCase();
+      return (name.includes("back panel") || name.includes("4mm")) &&
+        (thickness.includes("4") || name.includes("4mm"));
+    }),
+    [catalogue]
+  );
+
+  const selectedBoard = (id: string, options: CatalogueItem[]) =>
+    options.find((item) => item.id === id) || options[0] || null;
+
   const layoutWarnings = useMemo(() => {
     return walls.map((wall) => {
-      const used = wall.cabinets.reduce(
-        (sum, cabinet) => sum + cabinet.width * cabinet.quantity,
-        0
-      );
-
+      const floorUsed = wall.cabinets
+        .filter((cabinet) => cabinet.type === "BC" || cabinet.type === "DC" || cabinet.type === "TC")
+        .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
+      const tallWidth = wall.cabinets
+        .filter((cabinet) => cabinet.type === "TC")
+        .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
+      const upperUsed = wall.cabinets
+        .filter((cabinet) => cabinet.type === "WC" || cabinet.type === "Loft")
+        .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
+      const upperAllocation = Math.max(0, wall.length - tallWidth);
       return {
         wallId: wall.id,
         name: wall.name,
-        used,
-        remaining: wall.length - used,
-        valid: used <= wall.length,
+        floorUsed,
+        floorRemaining: wall.length - floorUsed,
+        upperUsed,
+        upperAllocation,
+        upperRemaining: upperAllocation - upperUsed,
+        valid: floorUsed <= wall.length && upperUsed <= upperAllocation,
       };
     });
   }, [walls]);
 
   const panels = useMemo(() => {
     const result: Panel[] = [];
-
     for (const cabinet of allCabinets) {
       const quantity = Math.max(1, cabinet.quantity);
       const w = cabinet.width;
       const h = cabinet.height;
       const d = cabinet.depth;
-
-      const carcass = "Chipboard";
-      const backMaterial = "Back Panel";
+      const carcassItem = selectedBoard(cabinet.carcassMaterialId, boardMaterials18);
+      const doorItem = selectedBoard(cabinet.doorMaterialId, boardMaterials18);
+      const backItem = selectedBoard(cabinet.backMaterialId, backMaterials4);
+      const carcass = carcassItem?.material_name || "Unselected 18mm board";
+      const doorBoard = doorItem?.material_name || "Unselected 18mm door board";
+      const backMaterial = backItem?.material_name || "Unselected 4mm back panel";
       const thickness = 1.8;
 
       const add = (
@@ -467,142 +506,59 @@ export default function PricingAndQuotationsPage() {
         count: number,
         colour = cabinet.carcassColour,
         material = carcass,
-        panelThickness = thickness
+        panelThickness = thickness,
+        catalogueItemId = carcassItem?.id
       ) => {
-        const panel = makePanel(
-          description,
-          width,
-          height,
-          panelThickness,
-          colour,
-          material,
-          count * quantity,
-          cabinet.id
-        );
-        if (panel) result.push(panel);
+        const panel = makePanel(description, width, height, panelThickness, colour, material, count * quantity, cabinet.id);
+        if (panel) {
+          panel.catalogueItemId = catalogueItemId;
+          result.push(panel);
+        }
       };
 
-      // Side panels.
       add(`${cabinet.type} side panel`, d, h, 2);
-
-      // Bottom and top panels: BC/DC have bottom; UC/TC/Loft have top.
       if (cabinet.type === "BC" || cabinet.type === "DC") {
         add(`${cabinet.type} bottom panel`, w - 3.6, d, 1);
       } else {
         add(`${cabinet.type} top panel`, w - 3.6, d, 1);
       }
-
-      // Shelves.
-      if (cabinet.shelves > 0) {
-        add(
-          `${cabinet.type} shelf`,
-          w - 3.6,
-          d - 2,
-          cabinet.shelves
-        );
-      }
-
-      // Back panel: 4mm, assumed fitted over the rear.
-      add(
-        `${cabinet.type} back panel`,
-        w,
-        h,
-        1,
-        cabinet.carcassColour,
-        backMaterial,
-        0.4
-      );
-
-      // Base and drawer cabinets have stretches.
+      if (cabinet.shelves > 0) add(`${cabinet.type} shelf`, w - 3.6, d - 2, cabinet.shelves);
+      add(`${cabinet.type} back panel`, w, h, 1, cabinet.carcassColour, backMaterial, 0.4, backItem?.id);
       if (cabinet.type === "BC" || cabinet.type === "DC") {
         add("Cabinet front and rear stretchers", w - 3.6, 10, 2);
       }
-
-      // Ordinary doors exclude the selected glass doors.
       const woodenDoors = Math.max(0, cabinet.doors - cabinet.glassDoors);
-
       if (woodenDoors > 0 && cabinet.type !== "DC") {
         const doorWidth = w / Math.max(1, cabinet.doors || 1);
-        add(
-          `${cabinet.type} wooden door`,
-          doorWidth - 0.3,
-          h - 0.3,
-          woodenDoors,
-          cabinet.doorColour
-        );
+        add(`${cabinet.type} wooden door`, doorWidth - 0.3, h - 0.3, woodenDoors, cabinet.doorColour, doorBoard, thickness, doorItem?.id);
       }
-
-      // Drawer fronts.
       if (cabinet.drawers > 0) {
         const drawerFrontHeight = Math.max(12, h / cabinet.drawers);
-        add(
-          "Drawer front",
-          w - 0.3,
-          drawerFrontHeight - 0.3,
-          cabinet.drawers,
-          cabinet.doorColour
-        );
-
-        // Drawer box components: 2 sides, front and back per drawer.
+        add("Drawer front", w - 0.3, drawerFrontHeight - 0.3, cabinet.drawers, cabinet.doorColour, doorBoard, thickness, doorItem?.id);
         add("Drawer box sides", Math.max(10, d - 10), 12, cabinet.drawers * 2);
         add("Drawer box front and back", w - 10, 12, cabinet.drawers * 2);
-        add(
-          "Drawer bottom panel",
-          w - 10,
-          Math.max(10, d - 10),
-          cabinet.drawers,
-          cabinet.carcassColour,
-          backMaterial,
-          0.4
-        );
-      }
-
-      if (cabinet.glassShelves > 0) {
-        // Glass shelves are costed separately, not as board panels.
+        add("Drawer bottom panel", w - 10, Math.max(10, d - 10), cabinet.drawers, cabinet.carcassColour, backMaterial, 0.4, backItem?.id);
       }
     }
-
     return result;
-  }, [allCabinets]);
+  }, [allCabinets, boardMaterials18, backMaterials4, catalogue]);
 
   const boardGroups = useMemo(() => {
     const groups = new Map<string, Panel[]>();
-
     for (const panel of panels) {
-      const key = `${panel.material}|${panel.colour}|${panel.thickness}`;
+      const key = `${panel.catalogueItemId || "missing"}|${panel.material}|${panel.colour}|${panel.thickness}`;
       const current = groups.get(key) || [];
       current.push(panel);
       groups.set(key, current);
     }
-
     return Array.from(groups.entries()).map(([key, groupPanels]) => {
-      const [material, colour, thickness] = key.split("|");
-
-      const catalogueItem = catalogue.find((item) => {
-        const name = item.material_name.toLowerCase();
-        const isBack = material === "Back Panel";
-        return isBack
-          ? name.includes("back panel") || name.includes("4mm")
-          : name.includes("chipboard") || name.includes("laminated board");
-      });
-
+      const [catalogueItemId, material, colour, thickness] = key.split("|");
+      const catalogueItem = catalogue.find((item) => item.id === catalogueItemId) || null;
       const boardSize = parseBoardSize(catalogueItem?.dimensions);
-      const packing = packPanels(
-        groupPanels,
-        boardSize.width,
-        boardSize.height
-      );
-
+      const packing = packPanels(groupPanels, boardSize.width, boardSize.height);
       return {
-        key,
-        material,
-        colour,
-        thickness,
-        panels: groupPanels,
-        boardSize,
-        packing,
-        price: Number(catalogueItem?.unit_price || 0),
-        catalogueItem,
+        key, material, colour, thickness, panels: groupPanels, boardSize, packing,
+        price: Number(catalogueItem?.unit_price || 0), catalogueItem,
       };
     });
   }, [panels, catalogue]);
@@ -698,27 +654,23 @@ export default function PricingAndQuotationsPage() {
         "hardware"
       );
 
-      const lProfile = findItem(catalogue, ["aluminium l shape profile handle"], 170);
-      const cProfile = findItem(catalogue, ["aluminium c shape profile handle"], 0);
-
+      const lProfile = findItem(catalogue, ["aluminium l shape profile handle", "l shape"], 170);
+      const uProfile = findItem(catalogue, ["aluminium u shape profile handle", "u shape"], 250);
       const lBars = Math.ceil(baseWidth / 300);
       const drawerFrontWidth = allCabinets
         .filter((cabinet) => cabinet.type === "DC")
         .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
-
-      const cBars = Math.ceil(drawerFrontWidth / 300);
-
-      addLine("l-profile", "Aluminium L profile handle", lBars, "3m length", lProfile.price, "hardware");
-      addLine("c-profile", "Aluminium C profile handle", cBars, "3m length", cProfile.price, "hardware");
+      const uBars = Math.ceil(drawerFrontWidth / 300);
+      addLine("l-profile", "Aluminium L profile handle (BC + DC, including island)", lBars, "3m length", lProfile.price, "hardware");
+      addLine("u-profile", "Aluminium U profile handle (DC drawer fronts)", uBars, "3m length", uProfile.price, "hardware");
     }
 
-    // One pack is a pair of hinges. BC/DC/UC/Loft use one pair per door;
-    // TC uses two pairs per door. Glass doors are included in the door count.
-    const totalDoorHingePacks = allCabinets.reduce(
-      (sum, cabinet) =>
-        sum + cabinet.doors * cabinet.quantity * (cabinet.type === "TC" ? 2 : 1),
-      0
-    );
+    // One pack is a pair of hinges: BC/WC/Loft one pack per door; TC two packs; DC none.
+    const totalDoorHingePacks = allCabinets.reduce((sum, cabinet) => {
+      const packsPerDoor = cabinet.type === "TC" ? 2 :
+        cabinet.type === "BC" || cabinet.type === "WC" || cabinet.type === "Loft" ? 1 : 0;
+      return sum + cabinet.doors * cabinet.quantity * packsPerDoor;
+    }, 0);
     const woodenDoorCount = allCabinets.reduce(
       (sum, cabinet) => sum + Math.max(0, cabinet.doors - cabinet.glassDoors) * cabinet.quantity,
       0
@@ -733,6 +685,17 @@ export default function PricingAndQuotationsPage() {
       hinge.price,
       "hardware"
     );
+
+    const pushToOpenItem = catalogue.find((item) => {
+      const name = item.material_name.toLowerCase();
+      return name.includes("push to open") && !name.includes("drawer") && !name.includes("rail");
+    });
+    const pushToOpenPrice = Number(pushToOpenItem?.unit_price ?? 10);
+    const pushToOpenDoorCount = allCabinets.reduce(
+      (sum, cabinet) => sum + (cabinet.type === "DC" ? 0 : cabinet.doors * cabinet.quantity),
+      0
+    );
+    addLine("push-to-open", "Push-to-open mechanism (per cabinet door; excludes DC drawer fronts)", pushToOpenDoorCount, "piece", pushToOpenPrice, "hardware");
 
     const drawerCount = allCabinets.reduce(
       (sum, cabinet) => sum + cabinet.drawers * cabinet.quantity,
@@ -775,9 +738,9 @@ export default function PricingAndQuotationsPage() {
     );
 
     if (glassDoorCount > 0) {
-      // Glass stock is 40 x 240 cm. Each door panel is split into pieces no
+      // Glass stock is 40 x 280 cm. Each door panel is split into pieces no
       // taller than 240 cm, then packed against the actual stock dimensions.
-      const glass = findItem(catalogue, ["glass 40", "40x240", "40 x 240"], 350);
+      const glass = findItem(catalogue, ["glass 40", "40x280", "40 x 280"], 350);
       const glassParts: Panel[] = [];
       for (const cabinet of allCabinets) {
         if (cabinet.glassDoors <= 0 || cabinet.doors <= 0) continue;
@@ -788,7 +751,7 @@ export default function PricingAndQuotationsPage() {
             const partWidth = Math.min(40, remainingWidth);
             let remainingHeight = cabinet.height;
             while (remainingHeight > 0) {
-              const partHeight = Math.min(240, remainingHeight);
+              const partHeight = Math.min(280, remainingHeight);
               const part = makePanel(
                 "Glass door panel section", partWidth, partHeight, 0,
                 "Clear", "Glass", 1, cabinet.id
@@ -800,12 +763,12 @@ export default function PricingAndQuotationsPage() {
           }
         }
       }
-      const glassPacking = packPanels(glassParts, 40, 240);
+      const glassPacking = packPanels(glassParts, 40, 280);
       addLine(
         "glass-doors",
-        "Glass for cabinet doors (40 x 240 cm stock; cut and nested by panel size)",
+        "Glass for cabinet doors (40 x 280 cm stock; cut and nested by panel size)",
         glassPacking.sheets,
-        "40 x 240 cm sheet",
+        "40 x 280 cm sheet",
         glass.price,
         "glass"
       );
@@ -841,7 +804,7 @@ export default function PricingAndQuotationsPage() {
     }
 
     if (glassShelfCount > 0) {
-      const glass = findItem(catalogue, ["glass 40", "40x240", "40 x 240"], 350);
+      const glass = findItem(catalogue, ["glass 40", "40x280", "40 x 280"], 350);
       const glassShelfArea = allCabinets.reduce(
         (sum, cabinet) =>
           sum +
@@ -1194,7 +1157,7 @@ export default function PricingAndQuotationsPage() {
               ? "Base cabinet"
               : cabinet.type === "DC"
                 ? "Drawer cabinet"
-                : cabinet.type === "UC"
+                : cabinet.type === "WC"
                   ? "Upper cabinet"
                   : cabinet.type === "TC"
                     ? "Tall cabinet"
@@ -1341,11 +1304,30 @@ export default function PricingAndQuotationsPage() {
           <input
             className={inputClass()}
             value={cabinet.doorColour}
-            onChange={(event) =>
-              onUpdate({ doorColour: event.target.value })
-            }
+            onChange={(event) => onUpdate({ doorColour: event.target.value })}
             placeholder="White"
           />
+        </label>
+        <label>
+          <span className={labelClass()}>Carcass board (18mm)</span>
+          <select className={inputClass()} value={cabinet.carcassMaterialId || boardMaterials18[0]?.id || ""} onChange={(event) => onUpdate({ carcassMaterialId: event.target.value })}>
+            {boardMaterials18.length === 0 && <option value="">No 18mm boards in catalogue</option>}
+            {boardMaterials18.map((item) => <option key={item.id} value={item.id}>{item.material_name} — {money(Number(item.unit_price || 0))}</option>)}
+          </select>
+        </label>
+        <label>
+          <span className={labelClass()}>Door / drawer-front board (18mm)</span>
+          <select className={inputClass()} value={cabinet.doorMaterialId || boardMaterials18[0]?.id || ""} onChange={(event) => onUpdate({ doorMaterialId: event.target.value })}>
+            {boardMaterials18.length === 0 && <option value="">No 18mm boards in catalogue</option>}
+            {boardMaterials18.map((item) => <option key={item.id} value={item.id}>{item.material_name} — {money(Number(item.unit_price || 0))}</option>)}
+          </select>
+        </label>
+        <label>
+          <span className={labelClass()}>Back panel (4mm)</span>
+          <select className={inputClass()} value={cabinet.backMaterialId || backMaterials4[0]?.id || ""} onChange={(event) => onUpdate({ backMaterialId: event.target.value })}>
+            {backMaterials4.length === 0 && <option value="">No 4mm back panels in catalogue</option>}
+            {backMaterials4.map((item) => <option key={item.id} value={item.id}>{item.material_name} — {money(Number(item.unit_price || 0))}</option>)}
+          </select>
         </label>
       </div>
 
@@ -1405,6 +1387,12 @@ export default function PricingAndQuotationsPage() {
         {message && (
           <div className="mb-4 rounded-lg border border-gray-200 bg-white px-4 py-3 text-sm">
             {message}
+          </div>
+        )}
+
+        {!catalogueLoading && (boardMaterials18.length === 0 || backMaterials4.length === 0) && (
+          <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            Board pricing needs active catalogue entries for 18mm chipboard/laminated boards and a 4mm back panel. Missing board types will currently calculate at GH₵0 until added to the catalogue.
           </div>
         )}
 
@@ -1564,11 +1552,18 @@ export default function PricingAndQuotationsPage() {
                 </div>
 
                 {walls.map((wall) => {
-                  const used = wall.cabinets.reduce(
-                    (sum, cabinet) => sum + cabinet.width * cabinet.quantity,
-                    0
-                  );
-                  const remaining = wall.length - used;
+                  const floorUsed = wall.cabinets
+                    .filter((cabinet) => cabinet.type === "BC" || cabinet.type === "DC" || cabinet.type === "TC")
+                    .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
+                  const tallWidth = wall.cabinets
+                    .filter((cabinet) => cabinet.type === "TC")
+                    .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
+                  const upperUsed = wall.cabinets
+                    .filter((cabinet) => cabinet.type === "WC" || cabinet.type === "Loft")
+                    .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
+                  const upperAllocation = Math.max(0, wall.length - tallWidth);
+                  const floorRemaining = wall.length - floorUsed;
+                  const upperRemaining = upperAllocation - upperUsed;
 
                   return (
                     <div
@@ -1616,27 +1611,24 @@ export default function PricingAndQuotationsPage() {
                         </label>
                       </div>
 
-                      <div className="mb-4 grid grid-cols-3 gap-2 rounded-lg bg-gray-50 p-3 text-center">
-                        <div>
-                          <p className="text-xs text-gray-500">Wall length</p>
-                          <p className="font-bold">{wall.length} cm</p>
+                      <div className="mb-4 grid gap-3 rounded-lg bg-gray-50 p-3 text-center md:grid-cols-2">
+                        <div className="rounded-lg bg-white p-3">
+                          <p className="text-xs font-semibold text-gray-500">Floor-level allocation (BC + DC + TC)</p>
+                          <p className="font-bold">{floorUsed} / {wall.length} cm used</p>
+                          <p className={`text-sm font-semibold ${floorRemaining < 0 ? "text-red-700" : "text-green-700"}`}>Remaining: {floorRemaining} cm</p>
                         </div>
-                        <div>
-                          <p className="text-xs text-gray-500">Cabinet width used</p>
-                          <p className="font-bold">{used} cm</p>
-                        </div>
-                        <div>
-                          <p className="text-xs text-gray-500">Remaining / filler</p>
-                          <p className={`font-bold ${remaining < 0 ? "text-red-700" : "text-green-700"}`}>
-                            {remaining} cm
-                          </p>
+                        <div className="rounded-lg bg-white p-3">
+                          <p className="text-xs font-semibold text-gray-500">Upper-level allocation (WC + Loft)</p>
+                          <p className="font-bold">{upperUsed} / {upperAllocation} cm used</p>
+                          <p className={`text-sm font-semibold ${upperRemaining < 0 ? "text-red-700" : "text-green-700"}`}>Remaining: {upperRemaining} cm</p>
+                          <p className="text-xs text-gray-500">Upper allocation excludes {tallWidth} cm occupied by TC.</p>
                         </div>
                       </div>
-
-                      {remaining < 0 && (
+                      {(floorRemaining < 0 || upperRemaining < 0) && (
                         <p className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-800">
-                          Cabinet divisions exceed this wall by {Math.abs(remaining)} cm.
-                          Reduce cabinet widths or quantities.
+                          {floorRemaining < 0 ? `Floor-level cabinets exceed the wall by ${Math.abs(floorRemaining)} cm. ` : ""}
+                          {upperRemaining < 0 ? `WC/Loft exceed the upper allocation by ${Math.abs(upperRemaining)} cm.` : ""}
+                          Reduce the relevant cabinet widths or quantities.
                         </p>
                       )}
 
@@ -1651,22 +1643,22 @@ export default function PricingAndQuotationsPage() {
                         )}
                       </div>
 
-                      {remaining > 0 && (
+                      {floorRemaining > 0 && (
                         <div className="mt-4 rounded-lg border border-dashed border-gray-300 bg-gray-50 p-3">
                           <p className="text-sm font-semibold">
-                            Remaining width: {remaining} cm
+                            Remaining floor-level width: {floorRemaining} cm
                           </p>
                           <p className="mt-1 text-xs text-gray-500">
                             This width can be used as a filler or allocated to another cabinet.
-                            A remaining width of 60 cm or less may be configured as a single-door cabinet.
+                            A remaining floor-level width of 60 cm or less may be configured as a single-door cabinet.
                           </p>
                           <button
                             type="button"
                             onClick={() => {
                               const cabinet = defaultCabinet("BC");
-                              cabinet.width = remaining;
+                              cabinet.width = floorRemaining;
                               cabinet.height = wall.height;
-                              cabinet.doors = remaining <= 60 ? 1 : 2;
+                              cabinet.doors = floorRemaining <= 60 ? 1 : 2;
                               setWalls((current) =>
                                 current.map((item) =>
                                   item.id === wall.id
@@ -1683,7 +1675,7 @@ export default function PricingAndQuotationsPage() {
                       )}
 
                       <div className="mt-4 flex flex-wrap gap-2">
-                        {(["BC", "DC", "UC", "TC", "Loft"] as CabinetType[]).map(
+                        {(["BC", "DC", "WC", "TC", "Loft"] as CabinetType[]).map(
                           (type) => (
                             <button
                               type="button"
@@ -1729,7 +1721,7 @@ export default function PricingAndQuotationsPage() {
                           )
                         )}
                         <div className="flex flex-wrap gap-2">
-                          {(["BC", "DC", "UC", "TC", "Loft"] as CabinetType[]).map(
+                          {(["BC", "DC", "WC", "TC", "Loft"] as CabinetType[]).map(
                             (type) => (
                               <button
                                 type="button"
@@ -1967,7 +1959,7 @@ export default function PricingAndQuotationsPage() {
               <div className="rounded-xl border border-gray-200 bg-white p-5">
                 <h2 className="font-bold">Kitchen-specific calculations</h2>
                 <p className="mt-1 text-sm text-gray-500">
-                  BC/DC contribute to worktop and L/C profile calculations; BC/DC/TC contribute to skirting and floor-leg calculations.
+                  BC/DC contribute to worktop and L/U profile calculations; BC/DC/TC contribute to skirting and floor-leg calculations.
                 </p>
                 <div className="mt-3 grid gap-3 md:grid-cols-3">
                   <div className="rounded-lg bg-gray-50 p-3">
