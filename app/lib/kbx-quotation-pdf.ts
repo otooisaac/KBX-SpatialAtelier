@@ -5,6 +5,7 @@ import {
   rgb,
   type PDFFont,
   type PDFPage,
+  type PDFImage,
 } from "pdf-lib";
 
 export type KBXQuotationLine = {
@@ -77,6 +78,120 @@ const MARGIN = 43;
 const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2;
 const BOTTOM_LIMIT = 65;
 
+/**
+ * Loads the KBX SVG logo from the public folder,
+ * converts it to PNG in the browser, and embeds it in the PDF.
+ *
+ * Public asset:
+ * /kbx-logo.svg
+ */
+async function loadKBXLogo(
+  pdf: PDFDocument
+): Promise<PDFImage | null> {
+  let objectUrl: string | null = null;
+
+  try {
+    const response = await fetch("/kbx-logo.svg", {
+      cache: "force-cache",
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        `Logo request failed: ${response.status}`
+      );
+    }
+
+    const svgText = await response.text();
+
+    const svgBlob = new Blob(
+      [svgText],
+      { type: "image/svg+xml;charset=utf-8" }
+    );
+
+    objectUrl = URL.createObjectURL(svgBlob);
+
+    const image = new Image();
+
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+
+      image.onerror = () =>
+        reject(new Error("Could not decode KBX SVG logo."));
+
+      image.src = objectUrl!;
+    });
+
+    const width = image.naturalWidth || 1200;
+    const height = image.naturalHeight || 600;
+
+    const scale = Math.min(
+      3,
+      1800 / Math.max(width, height)
+    );
+
+    const canvas = document.createElement("canvas");
+
+    canvas.width = Math.max(
+      1,
+      Math.round(width * scale)
+    );
+
+    canvas.height = Math.max(
+      1,
+      Math.round(height * scale)
+    );
+
+    const context = canvas.getContext("2d");
+
+    if (!context) {
+      throw new Error("Could not create logo canvas.");
+    }
+
+    context.clearRect(
+      0,
+      0,
+      canvas.width,
+      canvas.height
+    );
+
+    context.drawImage(
+      image,
+      0,
+      0,
+      canvas.width,
+      canvas.height
+    );
+
+    const pngDataUrl = canvas.toDataURL("image/png");
+
+    const base64 = pngDataUrl.split(",")[1];
+
+    if (!base64) {
+      throw new Error("Could not convert KBX logo to PNG.");
+    }
+
+    const binary = atob(base64);
+    const pngBytes = new Uint8Array(binary.length);
+
+    for (let i = 0; i < binary.length; i += 1) {
+      pngBytes[i] = binary.charCodeAt(i);
+    }
+
+    return await pdf.embedPng(pngBytes);
+  } catch (error) {
+    console.error(
+      "KBX logo could not be embedded in PDF:",
+      error
+    );
+
+    return null;
+  } finally {
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+}
+
 const num = (value: unknown) => {
   const result = Number(value);
   return Number.isFinite(result) ? result : 0;
@@ -100,6 +215,7 @@ const safeText = (value: unknown) =>
       "“": '"',
       "”": '"',
     };
+
     return replacements[character] ?? "";
   });
 
@@ -125,6 +241,7 @@ function wrapText(
   }
 
   if (current) lines.push(current);
+
   return lines.length ? lines : [""];
 }
 
@@ -137,7 +254,13 @@ function drawText(
   size = 9,
   color = TEXT
 ) {
-  page.drawText(safeText(text), { x, y, size, font, color });
+  page.drawText(safeText(text), {
+    x,
+    y,
+    size,
+    font,
+    color,
+  });
 }
 
 function drawRight(
@@ -151,7 +274,16 @@ function drawRight(
 ) {
   const clean = safeText(text);
   const width = font.widthOfTextAtSize(clean, size);
-  drawText(page, clean, rightX - width, y, font, size, color);
+
+  drawText(
+    page,
+    clean,
+    rightX - width,
+    y,
+    font,
+    size,
+    color
+  );
 }
 
 function drawSectionHeading(
@@ -160,27 +292,86 @@ function drawSectionHeading(
   y: number,
   bold: PDFFont
 ) {
-  drawText(page, heading.toUpperCase(), MARGIN, y, bold, 9, RED);
+  drawText(
+    page,
+    heading.toUpperCase(),
+    MARGIN,
+    y,
+    bold,
+    9,
+    RED
+  );
+
   page.drawLine({
     start: { x: MARGIN, y: y - 5 },
     end: { x: PAGE_WIDTH - MARGIN, y: y - 5 },
     thickness: 0.7,
     color: BORDER,
   });
+
   return y - 20;
 }
 
+/**
+ * Brand header with the actual KBX SVG logo.
+ * If the logo cannot load, a text-based KBX header is used.
+ */
 function drawBrandHeader(
   page: PDFPage,
   bold: PDFFont,
   regular: PDFFont,
-  subtitle: string
+  subtitle: string,
+  logo: PDFImage | null
 ) {
-  const center = PAGE_WIDTH / 2;
+  if (logo) {
+    const maxWidth = 165;
+    const maxHeight = 67;
 
-  drawText(page, "KBX", center - 28, PAGE_HEIGHT - 49, bold, 22, DARK);
-  drawText(page, "SPATIAL ATELIER", center - 39, PAGE_HEIGHT - 62, regular, 7, RED);
-  drawText(page, subtitle.toUpperCase(), MARGIN, PAGE_HEIGHT - 105, bold, 17, DARK);
+    const scale = Math.min(
+      maxWidth / logo.width,
+      maxHeight / logo.height
+    );
+
+    const logoWidth = logo.width * scale;
+    const logoHeight = logo.height * scale;
+
+    page.drawImage(logo, {
+      x: (PAGE_WIDTH - logoWidth) / 2,
+      y: PAGE_HEIGHT - 24 - logoHeight,
+      width: logoWidth,
+      height: logoHeight,
+    });
+  } else {
+    drawText(
+      page,
+      "KBX",
+      PAGE_WIDTH / 2 - 28,
+      PAGE_HEIGHT - 49,
+      bold,
+      22,
+      DARK
+    );
+
+    drawText(
+      page,
+      "SPATIAL ATELIER",
+      PAGE_WIDTH / 2 - 39,
+      PAGE_HEIGHT - 62,
+      regular,
+      7,
+      RED
+    );
+  }
+
+  drawText(
+    page,
+    subtitle.toUpperCase(),
+    MARGIN,
+    PAGE_HEIGHT - 105,
+    bold,
+    17,
+    DARK
+  );
 
   page.drawLine({
     start: { x: MARGIN, y: PAGE_HEIGHT - 115 },
@@ -190,7 +381,11 @@ function drawBrandHeader(
   });
 }
 
-function drawFooter(page: PDFPage, regular: PDFFont, pageNumber: number) {
+function drawFooter(
+  page: PDFPage,
+  regular: PDFFont,
+  pageNumber: number
+) {
   page.drawLine({
     start: { x: MARGIN, y: 34 },
     end: { x: PAGE_WIDTH - MARGIN, y: 34 },
@@ -198,9 +393,35 @@ function drawFooter(page: PDFPage, regular: PDFFont, pageNumber: number) {
     color: BORDER,
   });
 
-  drawText(page, "KBX SPATIAL ATELIER | ACCRA, GHANA", MARGIN, 21, regular, 7, MUTED);
-  drawRight(page, "+233 558 167 009 | +233 209 468 411", PAGE_WIDTH - MARGIN, 21, regular, 7, MUTED);
-  drawRight(page, `Page ${pageNumber}`, PAGE_WIDTH - MARGIN, 9, regular, 6, MUTED);
+  drawText(
+    page,
+    "KBX SPATIAL ATELIER | ACCRA, GHANA",
+    MARGIN,
+    21,
+    regular,
+    7,
+    MUTED
+  );
+
+  drawRight(
+    page,
+    "+233 558 167 009 | +233 209 468 411",
+    PAGE_WIDTH - MARGIN,
+    21,
+    regular,
+    7,
+    MUTED
+  );
+
+  drawRight(
+    page,
+    `Page ${pageNumber}`,
+    PAGE_WIDTH - MARGIN,
+    9,
+    regular,
+    6,
+    MUTED
+  );
 }
 
 function addPage(
@@ -208,11 +429,24 @@ function addPage(
   regular: PDFFont,
   bold: PDFFont,
   subtitle: string,
-  pageNumber: number
+  pageNumber: number,
+  logo: PDFImage | null
 ) {
-  const page = document.addPage([PAGE_WIDTH, PAGE_HEIGHT]);
-  drawBrandHeader(page, bold, regular, subtitle);
+  const page = document.addPage([
+    PAGE_WIDTH,
+    PAGE_HEIGHT,
+  ]);
+
+  drawBrandHeader(
+    page,
+    bold,
+    regular,
+    subtitle,
+    logo
+  );
+
   drawFooter(page, regular, pageNumber);
+
   return page;
 }
 
@@ -236,8 +470,25 @@ function drawInfoBox(
     borderWidth: 0.5,
   });
 
-  drawText(page, label.toUpperCase(), x + 7, y - 5, bold, 6.5, MUTED);
-  drawText(page, value || "N/A", x + 7, y - 18, regular, 8, DARK);
+  drawText(
+    page,
+    label.toUpperCase(),
+    x + 7,
+    y - 5,
+    bold,
+    6.5,
+    MUTED
+  );
+
+  drawText(
+    page,
+    value || "N/A",
+    x + 7,
+    y - 18,
+    regular,
+    8,
+    DARK
+  );
 }
 
 function drawTableHeader(
@@ -286,13 +537,21 @@ function drawTableHeader(
   return y - 20;
 }
 
-function downloadPdf(bytes: Uint8Array, filename: string) {
-  const blob = new Blob([bytes as BlobPart], { type: "application/pdf" });
+function downloadPdf(
+  bytes: Uint8Array,
+  filename: string
+) {
+  const blob = new Blob(
+    [bytes as BlobPart],
+    { type: "application/pdf" }
+  );
+
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
 
   anchor.href = url;
   anchor.download = filename;
+
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
@@ -308,7 +567,9 @@ function safeFilename(value: string) {
     .slice(0, 60) || "quotation";
 }
 
-function getSpaces(data: KBXQuotationData): KBXQuotationSpace[] {
+function getSpaces(
+  data: KBXQuotationData
+): KBXQuotationSpace[] {
   if (data.spaces?.length) return data.spaces;
 
   return [{
@@ -330,19 +591,29 @@ function getSpaces(data: KBXQuotationData): KBXQuotationSpace[] {
 }
 
 function getContractLines(data: KBXQuotationData) {
-  return getSpaces(data).flatMap((space) => space.lines);
+  return getSpaces(data).flatMap(
+    (space) => space.lines
+  );
 }
 
 function getCustomerLines(data: KBXQuotationData) {
   return getContractLines(data).filter((line) => {
     const group = line.group.toLowerCase();
-    return !["labour", "transport", "internal", "service", "description"].includes(group);
+
+    return ![
+      "labour",
+      "transport",
+      "internal",
+      "service",
+      "description",
+    ].includes(group);
   });
 }
 
 function getCustomerSubtotal(data: KBXQuotationData) {
   return getCustomerLines(data).reduce(
-    (sum, line) => sum + num(line.quantity) * num(line.unitPrice),
+    (sum, line) =>
+      sum + num(line.quantity) * num(line.unitPrice),
     0
   );
 }
@@ -363,7 +634,10 @@ function drawCostLine(
     customer ? 275 : 230
   );
 
-  const rowHeight = Math.max(22, descriptionLines.length * 10 + 8);
+  const rowHeight = Math.max(
+    22,
+    descriptionLines.length * 10 + 8
+  );
 
   if (rowNumber % 2 === 0) {
     page.drawRectangle({
@@ -375,21 +649,89 @@ function drawCostLine(
     });
   }
 
-  drawText(page, String(rowNumber).padStart(2, "0"), MARGIN + 6, y - 14, regular, 7.5);
+  drawText(
+    page,
+    String(rowNumber).padStart(2, "0"),
+    MARGIN + 6,
+    y - 14,
+    regular,
+    7.5
+  );
 
   descriptionLines.forEach((lineText, index) => {
-    drawText(page, lineText, MARGIN + (customer ? 34 : 37), y - 14 - index * 10, regular, 7.5);
+    drawText(
+      page,
+      lineText,
+      MARGIN + (customer ? 34 : 37),
+      y - 14 - index * 10,
+      regular,
+      7.5
+    );
   });
 
   if (customer) {
-    drawRight(page, String(line.quantity), MARGIN + 362, y - 14, regular, 7.5);
-    drawRight(page, money(line.unitPrice), MARGIN + 445, y - 14, regular, 7);
-    drawRight(page, money(line.quantity * line.unitPrice), PAGE_WIDTH - MARGIN - 5, y - 14, bold, 7);
+    drawRight(
+      page,
+      String(line.quantity),
+      MARGIN + 362,
+      y - 14,
+      regular,
+      7.5
+    );
+
+    drawRight(
+      page,
+      money(line.unitPrice),
+      MARGIN + 445,
+      y - 14,
+      regular,
+      7
+    );
+
+    drawRight(
+      page,
+      money(line.quantity * line.unitPrice),
+      PAGE_WIDTH - MARGIN - 5,
+      y - 14,
+      bold,
+      7
+    );
   } else {
-    drawRight(page, String(line.quantity), MARGIN + 325, y - 14, regular, 7.5);
-    drawText(page, line.unit, MARGIN + 337, y - 14, regular, 7);
-    drawRight(page, money(line.unitPrice), MARGIN + 460, y - 14, regular, 7);
-    drawRight(page, money(line.quantity * line.unitPrice), MARGIN + CONTENT_WIDTH - 5, y - 14, bold, 7);
+    drawRight(
+      page,
+      String(line.quantity),
+      MARGIN + 325,
+      y - 14,
+      regular,
+      7.5
+    );
+
+    drawText(
+      page,
+      line.unit,
+      MARGIN + 337,
+      y - 14,
+      regular,
+      7
+    );
+
+    drawRight(
+      page,
+      money(line.unitPrice),
+      MARGIN + 460,
+      y - 14,
+      regular,
+      7
+    );
+
+    drawRight(
+      page,
+      money(line.quantity * line.unitPrice),
+      MARGIN + CONTENT_WIDTH - 5,
+      y - 14,
+      bold,
+      7
+    );
   }
 
   page.drawLine({
@@ -402,58 +744,196 @@ function drawCostLine(
   return y - rowHeight;
 }
 
-export async function generateInternalCostingPdf(data: KBXQuotationData) {
+/* ============================================================
+   INTERNAL COSTING PDF
+============================================================ */
+
+export async function generateInternalCostingPdf(
+  data: KBXQuotationData
+) {
   const document = await PDFDocument.create();
 
-  document.setTitle(`KBX Internal Costing - ${data.quotationNumber}`);
+  document.setTitle(
+    `KBX Internal Costing - ${data.quotationNumber}`
+  );
+
   document.setAuthor("KBX Spatial Atelier");
   document.setSubject("Internal project costing");
 
-  const regular = await document.embedFont(StandardFonts.Helvetica);
-  const bold = await document.embedFont(StandardFonts.HelveticaBold);
+  const regular = await document.embedFont(
+    StandardFonts.Helvetica
+  );
+
+  const bold = await document.embedFont(
+    StandardFonts.HelveticaBold
+  );
+
+  // Load the KBX SVG logo once for the entire document.
+  const logo = await loadKBXLogo(document);
 
   let pageNumber = 1;
-  let page = addPage(document, regular, bold, "Internal Project Costing", pageNumber);
+
+  let page = addPage(
+    document,
+    regular,
+    bold,
+    "Internal Project Costing",
+    pageNumber,
+    logo
+  );
+
   let y = PAGE_HEIGHT - 139;
 
   const addNewPage = () => {
     pageNumber += 1;
-    page = addPage(document, regular, bold, "Internal Project Costing", pageNumber);
+
+    page = addPage(
+      document,
+      regular,
+      bold,
+      "Internal Project Costing",
+      pageNumber,
+      logo
+    );
+
     y = PAGE_HEIGHT - 140;
   };
 
-  drawInfoBox(page, "Quotation reference", data.quotationNumber, MARGIN, y, 160, regular, bold);
-  drawInfoBox(page, "Issue date", data.issueDate, MARGIN + 170, y, 110, regular, bold);
-  drawInfoBox(page, "Spaces", String(getSpaces(data).length), MARGIN + 290, y, CONTENT_WIDTH - 290, regular, bold);
+  drawInfoBox(
+    page,
+    "Quotation reference",
+    data.quotationNumber,
+    MARGIN,
+    y,
+    160,
+    regular,
+    bold
+  );
+
+  drawInfoBox(
+    page,
+    "Issue date",
+    data.issueDate,
+    MARGIN + 170,
+    y,
+    110,
+    regular,
+    bold
+  );
+
+  drawInfoBox(
+    page,
+    "Spaces",
+    String(getSpaces(data).length),
+    MARGIN + 290,
+    y,
+    CONTENT_WIDTH - 290,
+    regular,
+    bold
+  );
 
   y -= 48;
-  y = drawSectionHeading(page, "Client and project information", y, bold);
 
-  drawText(page, `Client: ${data.clientName}`, MARGIN, y, regular, 9);
-  drawText(page, `Phone: ${data.clientPhone || "N/A"}`, MARGIN + 260, y, regular, 9);
+  y = drawSectionHeading(
+    page,
+    "Client and project information",
+    y,
+    bold
+  );
+
+  drawText(
+    page,
+    `Client: ${data.clientName}`,
+    MARGIN,
+    y,
+    regular,
+    9
+  );
+
+  drawText(
+    page,
+    `Phone: ${data.clientPhone || "N/A"}`,
+    MARGIN + 260,
+    y,
+    regular,
+    9
+  );
+
   y -= 15;
 
-  drawText(page, `Project: ${data.projectName || data.projectType}`, MARGIN, y, regular, 9);
-  drawText(page, `Location: ${data.projectLocation || "N/A"}`, MARGIN + 260, y, regular, 9);
+  drawText(
+    page,
+    `Project: ${data.projectName || data.projectType}`,
+    MARGIN,
+    y,
+    regular,
+    9
+  );
+
+  drawText(
+    page,
+    `Location: ${data.projectLocation || "N/A"}`,
+    MARGIN + 260,
+    y,
+    regular,
+    9
+  );
+
   y -= 15;
 
-  drawText(page, `Email: ${data.clientEmail || "N/A"}`, MARGIN, y, regular, 9);
-  drawText(page, `Prepared by: ${data.preparedBy}`, MARGIN + 260, y, regular, 9);
+  drawText(
+    page,
+    `Email: ${data.clientEmail || "N/A"}`,
+    MARGIN,
+    y,
+    regular,
+    9
+  );
+
+  drawText(
+    page,
+    `Prepared by: ${data.preparedBy}`,
+    MARGIN + 260,
+    y,
+    regular,
+    9
+  );
+
   y -= 27;
 
-  y = drawSectionHeading(page, "Detailed costing breakdown by space", y, bold);
+  y = drawSectionHeading(
+    page,
+    "Detailed costing breakdown by space",
+    y,
+    bold
+  );
 
   const columns = [
     { x: MARGIN, width: 30, label: "NO." },
     { x: MARGIN + 30, width: 245, label: "DESCRIPTION" },
     { x: MARGIN + 275, width: 55, label: "QTY" },
     { x: MARGIN + 330, width: 65, label: "UNIT" },
-    { x: MARGIN + 395, width: 70, label: "UNIT COST", align: "right" as const },
-    { x: MARGIN + 465, width: 44, label: "TOTAL", align: "right" as const },
+    {
+      x: MARGIN + 395,
+      width: 70,
+      label: "UNIT COST",
+      align: "right" as const,
+    },
+    {
+      x: MARGIN + 465,
+      width: 44,
+      label: "TOTAL",
+      align: "right" as const,
+    },
   ];
 
   const drawHeader = () => {
-    y = drawTableHeader(page, y, bold, columns);
+    y = drawTableHeader(
+      page,
+      y,
+      bold,
+      columns
+    );
   };
 
   let rowNumber = 0;
@@ -469,14 +949,29 @@ export async function generateInternalCostingPdf(data: KBXQuotationData) {
       color: DARK,
     });
 
-    drawText(page, `${space.name} - ${space.projectType}`, MARGIN + 8, y - 13, bold, 8, WHITE);
+    drawText(
+      page,
+      `${space.name} - ${space.projectType}`,
+      MARGIN + 8,
+      y - 13,
+      bold,
+      8,
+      WHITE
+    );
+
     y -= 25;
+
     drawHeader();
 
     for (const line of space.lines) {
       const height = Math.max(
         22,
-        wrapText(line.description, regular, 7.5, 230).length * 10 + 8
+        wrapText(
+          line.description,
+          regular,
+          7.5,
+          230
+        ).length * 10 + 8
       );
 
       if (y - height < BOTTOM_LIMIT) {
@@ -485,7 +980,15 @@ export async function generateInternalCostingPdf(data: KBXQuotationData) {
       }
 
       rowNumber += 1;
-      y = drawCostLine(page, line, y, regular, bold, rowNumber);
+
+      y = drawCostLine(
+        page,
+        line,
+        y,
+        regular,
+        bold,
+        rowNumber
+      );
     }
 
     const totals = [
@@ -504,8 +1007,24 @@ export async function generateInternalCostingPdf(data: KBXQuotationData) {
     for (const [label, amount] of totals) {
       if (y < 85) addNewPage();
 
-      drawText(page, label, MARGIN + 270, y, label === "Space quotation value" ? bold : regular, 7.5);
-      drawRight(page, money(num(amount)), PAGE_WIDTH - MARGIN, y, bold, 7.5);
+      drawText(
+        page,
+        label,
+        MARGIN + 270,
+        y,
+        label === "Space quotation value" ? bold : regular,
+        7.5
+      );
+
+      drawRight(
+        page,
+        money(num(amount)),
+        PAGE_WIDTH - MARGIN,
+        y,
+        bold,
+        7.5
+      );
+
       y -= 13;
     }
 
@@ -514,7 +1033,12 @@ export async function generateInternalCostingPdf(data: KBXQuotationData) {
 
   if (y < 130) addNewPage();
 
-  y = drawSectionHeading(page, "Consolidated contract summary", y, bold);
+  y = drawSectionHeading(
+    page,
+    "Consolidated contract summary",
+    y,
+    bold
+  );
 
   const contractTotals = [
     ["Total project and material costs", data.mainProjectCost],
@@ -539,18 +1063,60 @@ export async function generateInternalCostingPdf(data: KBXQuotationData) {
         color: RED,
       });
 
-      drawText(page, label, MARGIN + 253, y - 13, bold, 8, WHITE);
-      drawRight(page, money(num(amount)), PAGE_WIDTH - MARGIN - 8, y - 13, bold, 9, WHITE);
+      drawText(
+        page,
+        label,
+        MARGIN + 253,
+        y - 13,
+        bold,
+        8,
+        WHITE
+      );
+
+      drawRight(
+        page,
+        money(num(amount)),
+        PAGE_WIDTH - MARGIN - 8,
+        y - 13,
+        bold,
+        9,
+        WHITE
+      );
+
       y -= 37;
     } else {
-      drawText(page, label, MARGIN + 255, y, regular, 8);
-      drawRight(page, money(num(amount)), PAGE_WIDTH - MARGIN, y, regular, 8);
+      drawText(
+        page,
+        label,
+        MARGIN + 255,
+        y,
+        regular,
+        8
+      );
+
+      drawRight(
+        page,
+        money(num(amount)),
+        PAGE_WIDTH - MARGIN,
+        y,
+        regular,
+        8
+      );
+
       y -= 15;
     }
   }
 
   if (y > BOTTOM_LIMIT) {
-    drawText(page, "INTERNAL DOCUMENT - NOT FOR CUSTOMER DISTRIBUTION", MARGIN, y - 10, bold, 7, RED);
+    drawText(
+      page,
+      "INTERNAL DOCUMENT - NOT FOR CUSTOMER DISTRIBUTION",
+      MARGIN,
+      y - 10,
+      bold,
+      7,
+      RED
+    );
   }
 
   const bytes = await document.save();
@@ -561,31 +1127,101 @@ export async function generateInternalCostingPdf(data: KBXQuotationData) {
   );
 }
 
-export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
+/* ============================================================
+   CUSTOMER QUOTATION PDF
+============================================================ */
+
+export async function generateCustomerQuotationPdf(
+  data: KBXQuotationData
+) {
   const document = await PDFDocument.create();
 
-  document.setTitle(`KBX Quotation - ${data.quotationNumber}`);
+  document.setTitle(
+    `KBX Quotation - ${data.quotationNumber}`
+  );
+
   document.setAuthor("KBX Spatial Atelier");
 
-  const regular = await document.embedFont(StandardFonts.Helvetica);
-  const bold = await document.embedFont(StandardFonts.HelveticaBold);
+  const regular = await document.embedFont(
+    StandardFonts.Helvetica
+  );
+
+  const bold = await document.embedFont(
+    StandardFonts.HelveticaBold
+  );
+
+  // Load the KBX SVG logo once for the entire document.
+  const logo = await loadKBXLogo(document);
 
   let pageNumber = 1;
-  let page = addPage(document, regular, bold, "Project Quotation", pageNumber);
+
+  let page = addPage(
+    document,
+    regular,
+    bold,
+    "Project Quotation",
+    pageNumber,
+    logo
+  );
+
   let y = PAGE_HEIGHT - 139;
 
   const addNewPage = () => {
     pageNumber += 1;
-    page = addPage(document, regular, bold, "Project Quotation", pageNumber);
+
+    page = addPage(
+      document,
+      regular,
+      bold,
+      "Project Quotation",
+      pageNumber,
+      logo
+    );
+
     y = PAGE_HEIGHT - 140;
   };
 
-  drawInfoBox(page, "Quotation reference", data.quotationNumber, MARGIN, y, 160, regular, bold);
-  drawInfoBox(page, "Issue date", data.issueDate, MARGIN + 170, y, 110, regular, bold);
-  drawInfoBox(page, "Spaces", String(getSpaces(data).length), MARGIN + 290, y, CONTENT_WIDTH - 290, regular, bold);
+  drawInfoBox(
+    page,
+    "Quotation reference",
+    data.quotationNumber,
+    MARGIN,
+    y,
+    160,
+    regular,
+    bold
+  );
+
+  drawInfoBox(
+    page,
+    "Issue date",
+    data.issueDate,
+    MARGIN + 170,
+    y,
+    110,
+    regular,
+    bold
+  );
+
+  drawInfoBox(
+    page,
+    "Spaces",
+    String(getSpaces(data).length),
+    MARGIN + 290,
+    y,
+    CONTENT_WIDTH - 290,
+    regular,
+    bold
+  );
 
   y -= 48;
-  y = drawSectionHeading(page, "Client and project information", y, bold);
+
+  y = drawSectionHeading(
+    page,
+    "Client and project information",
+    y,
+    bold
+  );
 
   page.drawRectangle({
     x: MARGIN,
@@ -605,22 +1241,128 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
     color: RED,
   });
 
-  drawText(page, "CLIENT NAME:", MARGIN + 12, y - 13, bold, 7, MUTED);
-  drawText(page, data.clientName, MARGIN + 100, y - 13, regular, 9);
-  drawText(page, "PHONE NUMBER:", MARGIN + 12, y - 29, bold, 7, MUTED);
-  drawText(page, data.clientPhone || "N/A", MARGIN + 100, y - 29, regular, 9);
-  drawText(page, "EMAIL ADDRESS:", MARGIN + 12, y - 45, bold, 7, MUTED);
-  drawText(page, data.clientEmail || "N/A", MARGIN + 100, y - 45, regular, 8);
+  drawText(
+    page,
+    "CLIENT NAME:",
+    MARGIN + 12,
+    y - 13,
+    bold,
+    7,
+    MUTED
+  );
 
-  drawText(page, "PROJECT NAME:", MARGIN + 280, y - 13, bold, 7, MUTED);
-  drawText(page, data.projectName || data.projectType, MARGIN + 370, y - 13, regular, 8);
-  drawText(page, "PROJECT LOCATION:", MARGIN + 280, y - 29, bold, 7, MUTED);
-  drawText(page, data.projectLocation || "N/A", MARGIN + 370, y - 29, regular, 8);
-  drawText(page, "PREPARED BY:", MARGIN + 280, y - 45, bold, 7, MUTED);
-  drawText(page, data.preparedBy, MARGIN + 370, y - 45, regular, 8);
+  drawText(
+    page,
+    data.clientName,
+    MARGIN + 100,
+    y - 13,
+    regular,
+    9
+  );
+
+  drawText(
+    page,
+    "PHONE NUMBER:",
+    MARGIN + 12,
+    y - 29,
+    bold,
+    7,
+    MUTED
+  );
+
+  drawText(
+    page,
+    data.clientPhone || "N/A",
+    MARGIN + 100,
+    y - 29,
+    regular,
+    9
+  );
+
+  drawText(
+    page,
+    "EMAIL ADDRESS:",
+    MARGIN + 12,
+    y - 45,
+    bold,
+    7,
+    MUTED
+  );
+
+  drawText(
+    page,
+    data.clientEmail || "N/A",
+    MARGIN + 100,
+    y - 45,
+    regular,
+    8
+  );
+
+  drawText(
+    page,
+    "PROJECT NAME:",
+    MARGIN + 280,
+    y - 13,
+    bold,
+    7,
+    MUTED
+  );
+
+  drawText(
+    page,
+    data.projectName || data.projectType,
+    MARGIN + 370,
+    y - 13,
+    regular,
+    8
+  );
+
+  drawText(
+    page,
+    "PROJECT LOCATION:",
+    MARGIN + 280,
+    y - 29,
+    bold,
+    7,
+    MUTED
+  );
+
+  drawText(
+    page,
+    data.projectLocation || "N/A",
+    MARGIN + 370,
+    y - 29,
+    regular,
+    8
+  );
+
+  drawText(
+    page,
+    "PREPARED BY:",
+    MARGIN + 280,
+    y - 45,
+    bold,
+    7,
+    MUTED
+  );
+
+  drawText(
+    page,
+    data.preparedBy,
+    MARGIN + 370,
+    y - 45,
+    regular,
+    8
+  );
 
   y -= 75;
-  y = drawSectionHeading(page, "Scope of work and deliverables", y, bold);
+
+  y = drawSectionHeading(
+    page,
+    "Scope of work and deliverables",
+    y,
+    bold
+  );
 
   const scope = [
     "Consultation and design brief",
@@ -647,27 +1389,69 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
   });
 
   y -= 36;
-  y = drawSectionHeading(page, "Itemised contract quotation", y, bold);
+
+  y = drawSectionHeading(
+    page,
+    "Itemised contract quotation",
+    y,
+    bold
+  );
 
   const columns = [
     { x: MARGIN, width: 28, label: "NO." },
-    { x: MARGIN + 28, width: 290, label: "ITEM DESCRIPTION AND SPECIFICATION" },
-    { x: MARGIN + 318, width: 48, label: "QTY", align: "right" as const },
-    { x: MARGIN + 366, width: 85, label: "UNIT PRICE", align: "right" as const },
-    { x: MARGIN + 451, width: 58, label: "TOTAL", align: "right" as const },
+    {
+      x: MARGIN + 28,
+      width: 290,
+      label: "ITEM DESCRIPTION AND SPECIFICATION",
+    },
+    {
+      x: MARGIN + 318,
+      width: 48,
+      label: "QTY",
+      align: "right" as const,
+    },
+    {
+      x: MARGIN + 366,
+      width: 85,
+      label: "UNIT PRICE",
+      align: "right" as const,
+    },
+    {
+      x: MARGIN + 451,
+      width: 58,
+      label: "TOTAL",
+      align: "right" as const,
+    },
   ];
 
   const drawHeader = () => {
-    y = drawTableHeader(page, y, bold, columns);
+    y = drawTableHeader(
+      page,
+      y,
+      bold,
+      columns
+    );
   };
 
   drawHeader();
 
   const customerGroups = [
-    { title: "WOODWORK, MATERIALS AND FABRICATION", groups: ["material", "hardware", "processing"] },
-    { title: "GLASS AND GLASS PROFILES", groups: ["glass", "glass-profile"] },
-    { title: "SELECTED ACCESSORIES", groups: ["accessory"] },
-    { title: "STONE AND WORKTOP", groups: ["worktop", "stone"] },
+    {
+      title: "WOODWORK, MATERIALS AND FABRICATION",
+      groups: ["material", "hardware", "processing"],
+    },
+    {
+      title: "GLASS AND GLASS PROFILES",
+      groups: ["glass", "glass-profile"],
+    },
+    {
+      title: "SELECTED ACCESSORIES",
+      groups: ["accessory"],
+    },
+    {
+      title: "STONE AND WORKTOP",
+      groups: ["worktop", "stone"],
+    },
   ];
 
   let rowNumber = 0;
@@ -683,7 +1467,16 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
       color: DARK,
     });
 
-    drawText(page, `${space.name} - ${space.projectType}`, MARGIN + 8, y - 13, bold, 8, WHITE);
+    drawText(
+      page,
+      `${space.name} - ${space.projectType}`,
+      MARGIN + 8,
+      y - 13,
+      bold,
+      8,
+      WHITE
+    );
+
     y -= 25;
 
     for (const group of customerGroups) {
@@ -703,13 +1496,27 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
         color: LIGHT,
       });
 
-      drawText(page, group.title, MARGIN + 7, y - 10, bold, 7, RED);
+      drawText(
+        page,
+        group.title,
+        MARGIN + 7,
+        y - 10,
+        bold,
+        7,
+        RED
+      );
+
       y -= 17;
 
       for (const line of matchingLines) {
         const height = Math.max(
           22,
-          wrapText(line.description, regular, 7.5, 275).length * 10 + 8
+          wrapText(
+            line.description,
+            regular,
+            7.5,
+            275
+          ).length * 10 + 8
         );
 
         if (y - height < BOTTOM_LIMIT) {
@@ -718,7 +1525,16 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
         }
 
         rowNumber += 1;
-        y = drawCostLine(page, line, y, regular, bold, rowNumber, true);
+
+        y = drawCostLine(
+          page,
+          line,
+          y,
+          regular,
+          bold,
+          rowNumber,
+          true
+        );
       }
     }
 
@@ -729,7 +1545,8 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
     );
 
     const spaceSubtotal = spaceLines.reduce(
-      (sum, line) => sum + num(line.quantity) * num(line.unitPrice),
+      (sum, line) =>
+        sum + num(line.quantity) * num(line.unitPrice),
       0
     );
 
@@ -753,11 +1570,27 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
 
   y -= 8;
 
-  drawRight(page, `SUBTOTAL: ${money(subtotal)}`, PAGE_WIDTH - MARGIN, y, bold, 9);
+  drawRight(
+    page,
+    `SUBTOTAL: ${money(subtotal)}`,
+    PAGE_WIDTH - MARGIN,
+    y,
+    bold,
+    9
+  );
+
   y -= 17;
 
   if (data.discount > 0) {
-    drawRight(page, `DISCOUNT: -${money(data.discount)}`, PAGE_WIDTH - MARGIN, y, regular, 8);
+    drawRight(
+      page,
+      `DISCOUNT: -${money(data.discount)}`,
+      PAGE_WIDTH - MARGIN,
+      y,
+      regular,
+      8
+    );
+
     y -= 18;
   }
 
@@ -769,13 +1602,36 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
     color: RED,
   });
 
-  drawText(page, "TOTAL QUOTATION AMOUNT", MARGIN + 260, y - 14, bold, 8, WHITE);
-  drawRight(page, money(data.grandTotal), PAGE_WIDTH - MARGIN - 9, y - 14, bold, 11, WHITE);
+  drawText(
+    page,
+    "TOTAL QUOTATION AMOUNT",
+    MARGIN + 260,
+    y - 14,
+    bold,
+    8,
+    WHITE
+  );
+
+  drawRight(
+    page,
+    money(data.grandTotal),
+    PAGE_WIDTH - MARGIN - 9,
+    y - 14,
+    bold,
+    11,
+    WHITE
+  );
+
   y -= 54;
 
   if (y < 145) addNewPage();
 
-  y = drawSectionHeading(page, "Payment terms", y, bold);
+  y = drawSectionHeading(
+    page,
+    "Payment terms",
+    y,
+    bold
+  );
 
   const boxGap = 10;
   const boxWidth = (CONTENT_WIDTH - boxGap) / 2;
@@ -814,25 +1670,78 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
     color: RED,
   });
 
-  drawText(page, "70% INITIAL PAYMENT", MARGIN + 9, y - 15, bold, 8, RED);
-  drawText(page, "A 70% deposit is required before cutting, fabrication and assembly commence.", MARGIN + 9, y - 29, regular, 7);
-  drawText(page, "30% FINAL PAYMENT", MARGIN + boxWidth + boxGap + 9, y - 15, bold, 8, RED);
-  drawText(page, "The remaining 30% balance is payable during installation.", MARGIN + boxWidth + boxGap + 9, y - 29, regular, 7);
+  drawText(
+    page,
+    "70% INITIAL PAYMENT",
+    MARGIN + 9,
+    y - 15,
+    bold,
+    8,
+    RED
+  );
+
+  drawText(
+    page,
+    "A 70% deposit is required before cutting, fabrication and assembly commence.",
+    MARGIN + 9,
+    y - 29,
+    regular,
+    7
+  );
+
+  drawText(
+    page,
+    "30% FINAL PAYMENT",
+    MARGIN + boxWidth + boxGap + 9,
+    y - 15,
+    bold,
+    8,
+    RED
+  );
+
+  drawText(
+    page,
+    "The remaining 30% balance is payable during installation.",
+    MARGIN + boxWidth + boxGap + 9,
+    y - 29,
+    regular,
+    7
+  );
 
   y -= 75;
 
   if (y < 75) addNewPage();
 
-  y = drawSectionHeading(page, "Project notes and schedule", y, bold);
+  y = drawSectionHeading(
+    page,
+    "Project notes and schedule",
+    y,
+    bold
+  );
 
-  const noteText = data.notes ||
+  const noteText =
+    data.notes ||
     "All dimensions and material specifications are subject to final site verification.";
 
-  const noteLines = wrapText(noteText, regular, 8, CONTENT_WIDTH - 10);
+  const noteLines = wrapText(
+    noteText,
+    regular,
+    8,
+    CONTENT_WIDTH - 10
+  );
 
   for (const line of noteLines) {
     if (y < BOTTOM_LIMIT) addNewPage();
-    drawText(page, line, MARGIN + 4, y, regular, 8);
+
+    drawText(
+      page,
+      line,
+      MARGIN + 4,
+      y,
+      regular,
+      8
+    );
+
     y -= 12;
   }
 
@@ -840,9 +1749,26 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
 
   if (y < BOTTOM_LIMIT + 35) addNewPage();
 
-  drawText(page, `PROJECT COMMENCEMENT: ${data.commencement || "To be agreed"}`, MARGIN, y, regular, 8);
+  drawText(
+    page,
+    `PROJECT COMMENCEMENT: ${data.commencement || "To be agreed"}`,
+    MARGIN,
+    y,
+    regular,
+    8
+  );
+
   y -= 14;
-  drawText(page, `PROJECT DURATION: ${data.duration || "To be confirmed"}`, MARGIN, y, regular, 8);
+
+  drawText(
+    page,
+    `PROJECT DURATION: ${data.duration || "To be confirmed"}`,
+    MARGIN,
+    y,
+    regular,
+    8
+  );
+
   y -= 32;
 
   if (y < 65) addNewPage();
@@ -861,10 +1787,45 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
     color: DARK,
   });
 
-  drawText(page, "CLIENT ACCEPTANCE", MARGIN, y - 13, bold, 7, RED);
-  drawText(page, "KBX SPATIAL ATELIER", PAGE_WIDTH - MARGIN - 220, y - 13, bold, 7, RED);
-  drawText(page, "Name / Signature / Date", MARGIN, y - 25, regular, 7, MUTED);
-  drawText(page, "Authorised representative", PAGE_WIDTH - MARGIN - 220, y - 25, regular, 7, MUTED);
+  drawText(
+    page,
+    "CLIENT ACCEPTANCE",
+    MARGIN,
+    y - 13,
+    bold,
+    7,
+    RED
+  );
+
+  drawText(
+    page,
+    "KBX SPATIAL ATELIER",
+    PAGE_WIDTH - MARGIN - 220,
+    y - 13,
+    bold,
+    7,
+    RED
+  );
+
+  drawText(
+    page,
+    "Name / Signature / Date",
+    MARGIN,
+    y - 25,
+    regular,
+    7,
+    MUTED
+  );
+
+  drawText(
+    page,
+    "Authorised representative",
+    PAGE_WIDTH - MARGIN - 220,
+    y - 25,
+    regular,
+    7,
+    MUTED
+  );
 
   const bytes = await document.save();
 
