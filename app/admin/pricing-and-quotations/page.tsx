@@ -2414,7 +2414,7 @@ export default function PricingAndQuotationsPage() {
 
                         {floorExceeded && (
                           <p className="mt-2 font-semibold text-red-800">
-                            Warning: Floor cabinets exceed this wall's
+                            Warning: Floor cabinets exceed this wall&apos;s available length.
                             available length.
                           </p>
                         )}
