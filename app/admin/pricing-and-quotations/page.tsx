@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -160,7 +159,9 @@ const parseBoardDimensions = (raw?: string) => {
   if (match) {
     const first = Number(match[1]);
     const second = Number(match[3]);
-    const feet = Boolean(match[2] || match[4] || (first <= 10 && second <= 10));
+    const feet = Boolean(
+      match[2] || match[4] || (first <= 10 && second <= 10)
+    );
 
     return {
       width: feet ? first * 30.48 : first,
@@ -168,9 +169,7 @@ const parseBoardDimensions = (raw?: string) => {
     };
   }
 
-  const cm = value.match(
-    /([\d.]+)\s*cm\s*x\s*([\d.]+)\s*cm/
-  );
+  const cm = value.match(/([\d.]+)\s*cm\s*x\s*([\d.]+)\s*cm/);
 
   return cm
     ? { width: Number(cm[1]), height: Number(cm[2]) }
@@ -319,6 +318,7 @@ function calculateSpace(
   }
 ): SpaceCalculation {
   const lines: CostLine[] = [];
+
   const cabinets = space.cabinets.filter(
     (cabinet) =>
       cabinet.width > 0 &&
@@ -473,6 +473,9 @@ function calculateSpace(
         (woodenDoors + glassDoors) * quantity;
     }
 
+    // BC, WC and Loft: one hinge pack per door.
+    // TC: two hinge packs per door.
+    // DC drawers do not receive door hinges by default.
     if (
       cabinet.type === "BC" ||
       cabinet.type === "WC" ||
@@ -482,15 +485,8 @@ function calculateSpace(
     }
 
     if (cabinet.type === "TC") {
-      hingePacks += (woodenDoors + glassDoors) * quantity;
-    }
-
-    if (cabinet.type === "DC") {
-      hingePacks += (woodenDoors + glassDoors) * quantity;
-    }
-
-    if (cabinet.type === "TC") {
-      hingePacks += (woodenDoors + glassDoors) * quantity;
+      hingePacks +=
+        2 * (woodenDoors + glassDoors) * quantity;
     }
 
     glassDoorCount += glassDoors * quantity;
@@ -536,7 +532,9 @@ function calculateSpace(
 
   let boardSheetCount = 0;
 
-  for (const group of boardGroups.values()) {
+  // Array.from avoids the Map iterator build error under the project's
+  // current TypeScript target.
+  for (const group of Array.from(boardGroups.values())) {
     const dimensions = parseBoardDimensions(
       group.item.dimensions
     );
@@ -584,10 +582,7 @@ function calculateSpace(
     (total, cabinet) =>
       total +
       ((cabinet.width + cabinet.height) / 1000) *
-        Math.max(
-          1,
-          cabinet.doors + cabinet.drawers
-        ) *
+        Math.max(1, cabinet.doors + cabinet.drawers) *
         cabinet.quantity,
     0
   );
@@ -759,10 +754,7 @@ function calculateSpace(
       (total, cabinet) => {
         const doorWidth =
           cabinet.width /
-          Math.max(
-            1,
-            cabinet.doors + cabinet.glassDoors
-          );
+          Math.max(1, cabinet.doors + cabinet.glassDoors);
 
         return (
           total +
@@ -1861,10 +1853,7 @@ export default function PricingAndQuotationsPage() {
                   rows={3}
                   value={activeSpace.notes}
                   onChange={(event) =>
-                    updateSpace(activeSpace.id, (space) => ({
-                      ...space,
-                      notes: event.target.value,
-                    }))
+                    setNotes(event.target.value)
                   }
                 />
               </label>
