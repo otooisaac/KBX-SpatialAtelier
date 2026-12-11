@@ -1013,85 +1013,55 @@ function calculateSpace(
 }
 
 /**
- * Customer quotation grouping:
- * - Cabinetry package combines materials, fabrication, hardware, LED,
- *   labour, installation, transport, services and project adjustments.
- * - Stone, glass, glass profile and selected accessories remain separate.
+ * Keep every calculated item as its own quotation line.
+ * The customer quotation is ordered by category, with materials first.
+ * Commercial adjustments are also shown separately rather than hidden
+ * inside a single cabinetry package amount.
  */
 function buildCustomerLines(
   sourceLines: CostLine[],
-  additionalPackageCosts = 0
+  adjustments: {
+    labour?: number;
+    transport?: number;
+    service?: number;
+    markup?: number;
+    discount?: number;
+  } = {}
 ): CostLine[] {
-  const separatedGroups = [
+  const groupOrder = [
+    "materials",
+    "hardware",
+    "processing",
     "worktop",
     "glass",
     "glass-profile",
     "accessory",
   ];
 
-  const packageLines = sourceLines.filter(
-    (line) => !separatedGroups.includes(line.group)
-  );
+  const result = [...sourceLines].sort((a, b) => {
+    const aIndex = groupOrder.indexOf(a.group);
+    const bIndex = groupOrder.indexOf(b.group);
+    const safeA = aIndex === -1 ? groupOrder.length : aIndex;
+    const safeB = bIndex === -1 ? groupOrder.length : bIndex;
+    return safeA - safeB;
+  });
 
-  const packageAmount =
-    packageLines.reduce(
-      (total, line) => total + line.quantity * line.unitPrice,
-      0
-    ) + additionalPackageCosts;
+  const additionalLines: Array<{
+    description: string;
+    amount: number;
+    group: string;
+  }> = [
+    { description: "Labour and installation", amount: adjustments.labour || 0, group: "labour" },
+    { description: "Transport", amount: adjustments.transport || 0, group: "transport" },
+    { description: "Other services", amount: adjustments.service || 0, group: "service" },
+    { description: "Markup", amount: adjustments.markup || 0, group: "markup" },
+    { description: "Discount", amount: -(adjustments.discount || 0), group: "discount" },
+  ];
 
-  const result: CostLine[] = [];
-
-  if (packageAmount > 0) {
-    const includedItems = Array.from(
-      new Set(packageLines.map((line) => line.description))
-    );
-
-    const includedDescription = includedItems.length
-      ? `Includes materials, fabrication, hardware, LED and related works. ${includedItems.join(", ")}.`
-      : "Cabinetry and related project works.";
-
+  for (const item of additionalLines) {
+    if (item.amount === 0) continue;
     result.push(
-      makeLine(
-        `Cabinetry, materials, fabrication, hardware, LED, labour, installation and transport. ${includedDescription}`,
-        1,
-        "project package",
-        packageAmount,
-        "cabinet-package"
-      )
-    );
-  }
-
-  const separateLabels: Record<string, string> = {
-    worktop: "Stone worktop",
-    glass: "Glass supply",
-    "glass-profile": "Aluminium glass-door profile",
-    accessory: "Selected accessories",
-  };
-
-  for (const group of separatedGroups) {
-    const groupLines = sourceLines.filter(
-      (line) => line.group === group
-    );
-
-    const amount = groupLines.reduce(
-      (total, line) => total + line.quantity * line.unitPrice,
-      0
-    );
-
-    if (amount <= 0) continue;
-
-    const descriptions = Array.from(
-      new Set(groupLines.map((line) => line.description))
-    );
-
-    result.push(
-      makeLine(
-        `${separateLabels[group]}: ${descriptions.join(", ")}`,
-        1,
-        "item",
-        amount,
-        group
-      )
+      makeLine(item.description, 1, "item", item.amount, item.group)
     );
   }
 
@@ -1473,20 +1443,27 @@ export default function PricingAndQuotationsPage() {
     (calculation) => calculation.lines
   );
 
-  const customerPackageAdjustment =
-    labourTotal +
-    transportTotal +
-    serviceTotal +
-    markup -
-    discount;
-
   const customerLines: KBXQuotationLine[] = buildCustomerLines(
     allDetailedLines,
-    customerPackageAdjustment
+    {
+      labour: labourTotal,
+      transport: transportTotal,
+      service: serviceTotal,
+      markup,
+      discount,
+    }
   ).map((item) => ({
     ...item,
     description: item.description,
   }));
+
+  const customerGroupTotal = (groups: string[]) =>
+    customerLines
+      .filter((line) => groups.includes(line.group || ""))
+      .reduce(
+        (total, line) => total + line.quantity * line.unitPrice,
+        0
+      );
 
   const quotationData = (): KBXQuotationData => {
     const quotationSpaces: KBXQuotationSpace[] = calculations.map(
@@ -1525,8 +1502,8 @@ export default function PricingAndQuotationsPage() {
           calculation.lines
         );
 
-        const spacePackageTotal = spaceCustomerLines
-          .filter((line) => line.group === "cabinet-package")
+        const spaceMainTotal = spaceCustomerLines
+          .filter((line) => line.group !== "accessory")
           .reduce(
             (total, line) => total + line.quantity * line.unitPrice,
             0
@@ -1537,7 +1514,7 @@ export default function PricingAndQuotationsPage() {
           name: calculation.space.name,
           projectType: calculation.space.projectType,
           lines: spaceCustomerLines,
-          mainProjectCost: spacePackageTotal,
+          mainProjectCost: spaceMainTotal,
           markup: 0,
           discount: 0,
           accessoryTotal: calculation.accessoryTotal,
@@ -2314,62 +2291,6 @@ export default function PricingAndQuotationsPage() {
                         </label>
                       </div>
 
-                      <div className="mt-4 flex flex-wrap gap-2">
-                        {(
-                          ["BC", "DC", "WC", "TC", "Loft"] as CabinetBaseType[]
-                        ).map((type) => (
-                          <button
-                            key={type}
-                            onClick={() => addCabinet(type, wall.id)}
-                            className="rounded-lg border px-3 py-2 text-xs font-bold"
-                          >
-                            + {type}
-                          </button>
-                        ))}
-                      </div>
-
-                      <div className="mt-3 rounded-lg border border-dashed p-3">
-                        <label className="block max-w-sm">
-                          <span className={labelClass}>
-                            Add exact remaining length as
-                          </span>
-                          <select
-                            className={inputClass}
-                            defaultValue=""
-                            onChange={(event) => {
-                              if (event.target.value) {
-                                addRemainingCabinet(
-                                  event.target.value as CabinetBaseType,
-                                  wall.id
-                                );
-                              }
-                              event.target.value = "";
-                            }}
-                          >
-                            <option value="">Select cabinet type</option>
-                            {(
-                              [
-                                "BC",
-                                "DC",
-                                "WC",
-                                "TC",
-                                "Loft",
-                              ] as CabinetBaseType[]
-                            ).map((type) => (
-                              <option key={type} value={type}>
-                                Remaining length as {type}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-
-                        <p className="mt-2 text-xs text-neutral-500">
-                          BC, DC and TC use the remaining floor length.
-                          WC and Loft use the remaining upper length after
-                          TC has been deducted.
-                        </p>
-                      </div>
-
                       <div className="mt-4 space-y-3">
                         <h3 className="text-sm font-bold">
                           {wall.name} cabinet divisions
@@ -2415,7 +2336,6 @@ export default function PricingAndQuotationsPage() {
                         {floorExceeded && (
                           <p className="mt-2 font-semibold text-red-800">
                             Warning: Floor cabinets exceed this wall&apos;s available length.
-                            available length.
                           </p>
                         )}
 
@@ -2426,6 +2346,60 @@ export default function PricingAndQuotationsPage() {
                             widths or quantities.
                           </p>
                         )}
+                      </div>
+
+                      <div className="mt-5 border-t pt-4">
+                        <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-neutral-500">
+                          Add another cabinet to {wall.name}
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          {(
+                            ["BC", "DC", "WC", "TC", "Loft"] as CabinetBaseType[]
+                          ).map((type) => (
+                            <button
+                              key={type}
+                              onClick={() => addCabinet(type, wall.id)}
+                              className="rounded-lg border px-3 py-2 text-xs font-bold"
+                            >
+                              + {type}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="mt-3 rounded-lg border border-dashed p-3">
+                          <label className="block max-w-sm">
+                            <span className={labelClass}>
+                              Add exact remaining length as
+                            </span>
+                            <select
+                              className={inputClass}
+                              defaultValue=""
+                              onChange={(event) => {
+                                if (event.target.value) {
+                                  addRemainingCabinet(
+                                    event.target.value as CabinetBaseType,
+                                    wall.id
+                                  );
+                                }
+                                event.target.value = "";
+                              }}
+                            >
+                              <option value="">Select cabinet type</option>
+                              {(
+                                ["BC", "DC", "WC", "TC", "Loft"] as CabinetBaseType[]
+                              ).map((type) => (
+                                <option key={type} value={type}>
+                                  Remaining length as {type}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <p className="mt-2 text-xs text-neutral-500">
+                            BC, DC and TC use the remaining floor length.
+                            WC and Loft use the remaining upper length after
+                            TC has been deducted.
+                          </p>
+                        </div>
                       </div>
                     </div>
                   );
@@ -2439,32 +2413,37 @@ export default function PricingAndQuotationsPage() {
                   run is included in the worktop calculation.
                 </p>
 
-                <div className="flex flex-wrap gap-2">
-                  {(
-                    [
-                      "IslandBC",
-                      "IslandDC",
-                      "IslandWC",
-                      "IslandTC",
-                      "IslandLoft",
-                    ] as CabinetType[]
-                  ).map((type) => (
-                    <button
-                      key={type}
-                      onClick={() => addCabinet(type)}
-                      className="rounded-lg border px-3 py-2 text-xs font-bold"
-                    >
-                      + {type}
-                    </button>
-                  ))}
-                </div>
-
                 <div className="mt-4 space-y-4">
                   {activeSpace.cabinets
                     .filter((cabinet) => isIsland(cabinet.type))
                     .map((cabinet, index) =>
                       renderCabinetCard(cabinet, index)
                     )}
+                </div>
+
+                <div className="mt-5 border-t pt-4">
+                  <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-neutral-500">
+                    Add another island cabinet
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {(
+                      [
+                        "IslandBC",
+                        "IslandDC",
+                        "IslandWC",
+                        "IslandTC",
+                        "IslandLoft",
+                      ] as CabinetType[]
+                    ).map((type) => (
+                      <button
+                        key={type}
+                        onClick={() => addCabinet(type)}
+                        className="rounded-lg border px-3 py-2 text-xs font-bold"
+                      >
+                        + {type}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
@@ -2785,7 +2764,7 @@ export default function PricingAndQuotationsPage() {
 
               <div className="ml-auto max-w-md space-y-2 border-t pt-4 text-sm">
                 <p className="flex justify-between">
-                  Materials, fabrication and hardware
+                  Materials, hardware, glass and fabrication
                   <strong>{money(mainTotal)}</strong>
                 </p>
 
@@ -2896,6 +2875,7 @@ export default function PricingAndQuotationsPage() {
                   <tr>
                     <th className="p-2 text-left">Description</th>
                     <th className="p-2 text-right">Qty</th>
+                    <th className="p-2 text-right">Unit price</th>
                     <th className="p-2 text-right">Amount</th>
                   </tr>
                 </thead>
@@ -2912,6 +2892,10 @@ export default function PricingAndQuotationsPage() {
                       </td>
 
                       <td className="p-2 text-right">
+                        {money(item.unitPrice)}
+                      </td>
+
+                      <td className="p-2 text-right">
                         {money(item.quantity * item.unitPrice)}
                       </td>
                     </tr>
@@ -2922,45 +2906,36 @@ export default function PricingAndQuotationsPage() {
 
             <div className="ml-auto max-w-md space-y-2 border-t pt-4 text-sm">
               <p className="flex justify-between">
-                Cabinetry and related works
-                <strong>
-                  {money(
-                    customerLines
-                      .filter(
-                        (line) => line.group === "cabinet-package"
-                      )
-                      .reduce(
-                        (total, line) =>
-                          total + line.quantity * line.unitPrice,
-                        0
-                      )
-                  )}
-                </strong>
+                Materials <strong>{money(customerGroupTotal(["materials"]))}</strong>
               </p>
-
               <p className="flex justify-between">
-                Stone, glass and glass profile
-                <strong>
-                  {money(
-                    customerLines
-                      .filter((line) =>
-                        ["worktop", "glass", "glass-profile"].includes(
-                          line.group
-                        )
-                      )
-                      .reduce(
-                        (total, line) =>
-                          total + line.quantity * line.unitPrice,
-                        0
-                      )
-                  )}
-                </strong>
+                Hardware <strong>{money(customerGroupTotal(["hardware"]))}</strong>
               </p>
-
               <p className="flex justify-between">
-                Accessories <strong>{money(accessoryTotal)}</strong>
+                Processing and fabrication <strong>{money(customerGroupTotal(["processing"]))}</strong>
               </p>
-
+              <p className="flex justify-between">
+                Worktops, glass and profiles
+                <strong>{money(customerGroupTotal(["worktop", "glass", "glass-profile"]))}</strong>
+              </p>
+              <p className="flex justify-between">
+                Accessories <strong>{money(customerGroupTotal(["accessory"]))}</strong>
+              </p>
+              <p className="flex justify-between">
+                Labour and installation <strong>{money(customerGroupTotal(["labour"]))}</strong>
+              </p>
+              <p className="flex justify-between">
+                Transport <strong>{money(customerGroupTotal(["transport"]))}</strong>
+              </p>
+              <p className="flex justify-between">
+                Other services <strong>{money(customerGroupTotal(["service"]))}</strong>
+              </p>
+              <p className="flex justify-between">
+                Markup <strong>{money(customerGroupTotal(["markup"]))}</strong>
+              </p>
+              <p className="flex justify-between">
+                Discount <strong>{money(customerGroupTotal(["discount"]))}</strong>
+              </p>
               <p className="flex justify-between border-t pt-3 text-lg font-bold">
                 Grand total <strong>{money(grandTotal)}</strong>
               </p>
