@@ -203,11 +203,6 @@ const defaultSpace = (name = "Kitchen"): Space => {
   return space;
 };
 
-/**
- * Calculate the remaining width for a wall cabinet.
- * A remaining cabinet is excluded from the calculation so its width
- * automatically adjusts whenever other cabinets are added or edited.
- */
 function getRemainingWidth(
   space: Space,
   wallId: string,
@@ -284,9 +279,14 @@ const parseBoardDimensions = (raw?: string) => {
 
   const cm = value.match(/([\d.]+)\s*cm\s*x\s*([\d.]+)\s*cm/);
 
-  return cm
-    ? { width: Number(cm[1]), height: Number(cm[2]) }
-    : { width: 244, height: 122 };
+  if (cm) {
+    return {
+      width: Number(cm[1]),
+      height: Number(cm[2]),
+    };
+  }
+
+  return { width: 244, height: 122 };
 };
 
 const makeLine = (
@@ -308,7 +308,8 @@ const makeLine = (
 
 /**
  * First-fit decreasing guillotine nesting.
- * Panels are centimetres. Offcuts are reused within each material/colour group.
+ * Panel dimensions are in centimetres.
+ * Offcuts are reused within each material/colour group.
  */
 function countSheets(
   rectangles: Array<{ w: number; h: number }>,
@@ -428,7 +429,7 @@ function calculateSpace(
     ledCase: boolean;
     ledCable: boolean;
     ledLength: number;
-    includeScrews: boolean;
+    includeProjectAllowances: boolean;
   }
 ): SpaceCalculation {
   const lines: CostLine[] = [];
@@ -463,9 +464,13 @@ function calculateSpace(
     quantity: number,
     customColour = ""
   ) => {
-    if (!item || width <= 0 || height <= 0) return;
+    if (!item || width <= 0 || height <= 0 || quantity <= 0) return;
 
-    const colour = customColour.trim() || item.colour?.trim() || "Unspecified colour";
+    const colour =
+      customColour.trim() ||
+      item.colour?.trim() ||
+      "Unspecified colour";
+
     const key = `${item.id}::${colour.toLowerCase()}`;
 
     const group = boardGroups.get(key) || {
@@ -481,7 +486,6 @@ function calculateSpace(
     boardGroups.set(key, group);
   };
 
-  let baseRun = 0;
   let dcDrawerCount = 0;
   let tcRun = 0;
   let upperRun = 0;
@@ -526,11 +530,12 @@ function calculateSpace(
       ["back", "4mm"]
     );
 
+    // Two sides, top and bottom.
     const carcassPanels = [
       { w: depth, h: height },
       { w: depth, h: height },
-      { w: depth, h: width },
-      { w: depth, h: width },
+      { w: width, h: depth },
+      { w: width, h: depth },
     ];
 
     for (
@@ -538,7 +543,7 @@ function calculateSpace(
       shelf < Math.max(0, Math.floor(cabinet.shelves));
       shelf++
     ) {
-      carcassPanels.push({ w: depth, h: width });
+      carcassPanels.push({ w: width, h: depth });
     }
 
     for (const panel of carcassPanels) {
@@ -556,6 +561,7 @@ function calculateSpace(
     const glassDoors = Math.max(0, Math.floor(cabinet.glassDoors));
     const drawers = Math.max(0, Math.floor(cabinet.drawers));
 
+    // Visible wooden doors.
     for (let door = 0; door < woodenDoors; door++) {
       addPanel(
         fronts,
@@ -567,6 +573,7 @@ function calculateSpace(
       );
     }
 
+    // Visible drawer fronts.
     for (let drawer = 0; drawer < drawers; drawer++) {
       addPanel(
         fronts,
@@ -578,18 +585,52 @@ function calculateSpace(
       );
     }
 
+    // Drawer-box components: two sides, internal front and back.
+    // The visible drawer front is calculated separately above.
+    if (drawers > 0) {
+      const drawerWidth = Math.max(1, width / drawers - 8);
+      const drawerDepth = Math.max(1, depth - 8);
+      const drawerHeight = 12;
+
+      for (let drawer = 0; drawer < drawers; drawer++) {
+        addPanel(
+          carcass,
+          drawerDepth,
+          drawerHeight,
+          "18mm drawer-box sides",
+          quantity * 2,
+          colour
+        );
+
+        addPanel(
+          carcass,
+          drawerWidth,
+          drawerHeight,
+          "18mm drawer-box front and back",
+          quantity * 2,
+          colour
+        );
+
+        addPanel(
+          back,
+          drawerWidth,
+          drawerDepth,
+          "4mm drawer-box bottoms",
+          quantity,
+          colour
+        );
+      }
+    }
+
+    // Cabinet rear panel.
     addPanel(
       back,
       width,
       height,
-      "4mm back panels",
+      "4mm cabinet back panels",
       quantity,
       colour
     );
-
-    if (type === "BC" || type === "DC") {
-      baseRun += width * quantity;
-    }
 
     if (type === "DC") {
       dcDrawerCount += drawers * quantity;
@@ -597,9 +638,13 @@ function calculateSpace(
     }
 
     if (type === "TC") tcRun += width * quantity;
-    if (type === "WC" || type === "Loft") upperRun += width * quantity;
+    if (type === "WC" || type === "Loft") {
+      upperRun += width * quantity;
+    }
 
-    if (type === "BC" || type === "DC") legSets += quantity;
+    if (type === "BC" || type === "DC") {
+      legSets += quantity;
+    }
 
     shelfPins +=
       Math.max(0, Math.floor(cabinet.shelves)) * 4 * quantity;
@@ -631,9 +676,7 @@ function calculateSpace(
       glassArea +=
         (glassWidth * height * glassDoors * quantity) / 10000;
 
-      // One complete rectangular frame per cabinet, not one frame per door.
-      // Example: 70cm wide × 90cm high = 3.2m per cabinet.
-      // Quantity 2 = 6.4m, requiring 3 lengths of 3m.
+      // One complete rectangular frame per cabinet.
       glassProfileMetres +=
         (2 * (width + height) * quantity) / 100;
     }
@@ -684,8 +727,7 @@ function calculateSpace(
     }
   }
 
-  // All wall divisions are kept separate in the layout.
-  // Board nesting is consolidated by selected board and colour across the space.
+  // Consolidate board requirements by selected material and colour.
   for (const group of Array.from(boardGroups.values())) {
     const dimensions = parseBoardDimensions(group.item.dimensions);
 
@@ -694,6 +736,8 @@ function calculateSpace(
       dimensions.width,
       dimensions.height
     );
+
+    if (sheets <= 0) continue;
 
     lines.push(
       makeLine(
@@ -706,12 +750,10 @@ function calculateSpace(
       )
     );
 
-    if (sheets > 0) {
-      lines.push(
-        makeLine("Board cutting", sheets, "board(s)", 20, "processing"),
-        makeLine("Board grooving", sheets, "board(s)", 10, "processing")
-      );
-    }
+    lines.push(
+      makeLine("Board cutting", sheets, "board(s)", 20, "processing"),
+      makeLine("Board grooving", sheets, "board(s)", 10, "processing")
+    );
   }
 
   const edgingMetres = cabinets.reduce(
@@ -885,20 +927,32 @@ function calculateSpace(
       findItem(catalogue, ["glass", "40"]) ||
       findItem(catalogue, ["glass"]);
 
-    const glassSheets = Math.ceil(glassArea / 0.96);
+    const glassDimensions = parseBoardDimensions(
+      glass?.dimensions || "40 × 280 cm"
+    );
+
+    const glassSheetArea =
+      (glassDimensions.width * glassDimensions.height) / 10000;
+
+    const glassSheets =
+      glassSheetArea > 0
+        ? Math.ceil(glassArea / glassSheetArea)
+        : 0;
 
     lines.push(
       makeLine(
-        "Glass doors (40 × 240cm stock)",
+        "Glass doors",
         glassSheets,
         "sheet(s)",
         glass ? itemPrice(glass) : 350,
         "glass",
-        "40 × 240 cm"
+        `${glassDimensions.width} × ${glassDimensions.height} cm`
       )
     );
 
-    const profile = findItem(catalogue, ["aluminium", "glass"]);
+    const profile =
+      findItem(catalogue, ["aluminium", "glass"]) ||
+      findItem(catalogue, ["glass", "profile"]);
 
     lines.push(
       makeLine(
@@ -911,27 +965,28 @@ function calculateSpace(
     );
   }
 
-  const ledUnits = Math.ceil(settings.ledLength / 3);
+  // Project-wide lighting and screw allowances are applied only once.
+  if (settings.includeProjectAllowances) {
+    const ledUnits = Math.ceil(settings.ledLength / 3);
 
-  if (settings.ledStrip && ledUnits > 0) {
-    lines.push(
-      makeLine("LED light strip (3m)", ledUnits, "unit(s)", 80, "hardware")
-    );
-  }
+    if (settings.ledStrip && ledUnits > 0) {
+      lines.push(
+        makeLine("LED light strip (3m)", ledUnits, "unit(s)", 80, "hardware")
+      );
+    }
 
-  if (settings.ledCase && ledUnits > 0) {
-    lines.push(
-      makeLine("LED strip case (3m)", ledUnits, "unit(s)", 80, "hardware")
-    );
-  }
+    if (settings.ledCase && ledUnits > 0) {
+      lines.push(
+        makeLine("LED strip case (3m)", ledUnits, "unit(s)", 80, "hardware")
+      );
+    }
 
-  if (settings.ledCable && ledUnits > 0) {
-    lines.push(
-      makeLine("LED cable (3m)", ledUnits, "unit(s)", 30, "hardware")
-    );
-  }
+    if (settings.ledCable && ledUnits > 0) {
+      lines.push(
+        makeLine("LED cable (3m)", ledUnits, "unit(s)", 30, "hardware")
+      );
+    }
 
-  if (settings.includeScrews) {
     lines.push(
       makeLine("Project screws allowance", 1, "project", 200, "hardware")
     );
@@ -971,6 +1026,7 @@ function calculateSpace(
     }
   }
 
+  // Every selected accessory remains its own separate costing line.
   Object.entries(space.accessories).forEach(([id, quantity]) => {
     const item = catalogue.find(
       (catalogueItem) => catalogueItem.id === id
@@ -1012,12 +1068,6 @@ function calculateSpace(
   };
 }
 
-/**
- * Keep every calculated item as its own quotation line.
- * The customer quotation is ordered by category, with materials first.
- * Commercial adjustments are also shown separately rather than hidden
- * inside a single cabinetry package amount.
- */
 function buildCustomerLines(
   sourceLines: CostLine[],
   adjustments: {
@@ -1028,6 +1078,7 @@ function buildCustomerLines(
     discount?: number;
   } = {}
 ): CostLine[] {
+  // Materials must always appear first in the customer quotation.
   const groupOrder = [
     "materials",
     "hardware",
@@ -1051,15 +1102,36 @@ function buildCustomerLines(
     amount: number;
     group: string;
   }> = [
-    { description: "Labour and installation", amount: adjustments.labour || 0, group: "labour" },
-    { description: "Transport", amount: adjustments.transport || 0, group: "transport" },
-    { description: "Other services", amount: adjustments.service || 0, group: "service" },
-    { description: "Markup", amount: adjustments.markup || 0, group: "markup" },
-    { description: "Discount", amount: -(adjustments.discount || 0), group: "discount" },
+    {
+      description: "Labour and installation",
+      amount: adjustments.labour || 0,
+      group: "labour",
+    },
+    {
+      description: "Transport",
+      amount: adjustments.transport || 0,
+      group: "transport",
+    },
+    {
+      description: "Other services",
+      amount: adjustments.service || 0,
+      group: "service",
+    },
+    {
+      description: "Markup",
+      amount: adjustments.markup || 0,
+      group: "markup",
+    },
+    {
+      description: "Discount",
+      amount: -(adjustments.discount || 0),
+      group: "discount",
+    },
   ];
 
   for (const item of additionalLines) {
     if (item.amount === 0) continue;
+
     result.push(
       makeLine(item.description, 1, "item", item.amount, item.group)
     );
@@ -1190,7 +1262,7 @@ export default function PricingAndQuotationsPage() {
           ledCase,
           ledCable,
           ledLength,
-          includeScrews: index === 0,
+          includeProjectAllowances: index === 0,
         })
       ),
     [
@@ -1298,11 +1370,6 @@ export default function PricingAndQuotationsPage() {
     }));
   };
 
-  /**
-   * Add a cabinet using the exact remaining width.
-   * Existing remaining cabinet on the same level is replaced.
-   * Its width will continue to adjust as other cabinets are edited.
-   */
   const addRemainingCabinet = (
     type: CabinetBaseType,
     wallId: string
@@ -1452,10 +1519,7 @@ export default function PricingAndQuotationsPage() {
       markup,
       discount,
     }
-  ).map((item) => ({
-    ...item,
-    description: item.description,
-  }));
+  );
 
   const customerGroupTotal = (groups: string[]) =>
     customerLines
@@ -1509,6 +1573,11 @@ export default function PricingAndQuotationsPage() {
             0
           );
 
+        const spaceSubtotal = spaceCustomerLines.reduce(
+          (total, line) => total + line.quantity * line.unitPrice,
+          0
+        );
+
         return {
           id: calculation.space.id,
           name: calculation.space.name,
@@ -1521,16 +1590,8 @@ export default function PricingAndQuotationsPage() {
           labourTotal: 0,
           transportTotal: 0,
           serviceTotal: 0,
-          subtotal:
-            spaceCustomerLines.reduce(
-              (total, line) => total + line.quantity * line.unitPrice,
-              0
-            ),
-          grandTotal:
-            spaceCustomerLines.reduce(
-              (total, line) => total + line.quantity * line.unitPrice,
-              0
-            ),
+          subtotal: spaceSubtotal,
+          grandTotal: spaceSubtotal,
           notes: spaceNotes,
         };
       }
@@ -1675,8 +1736,9 @@ export default function PricingAndQuotationsPage() {
   };
 
   /**
-   * Each wall has its own cabinet division.
-   * Remaining-length cabinets are always displayed last.
+   * Cabinet cards are rendered first.
+   * The add-cabinet controls are rendered underneath them,
+   * so they remain below the existing cabinets when scrolling.
    */
   const renderCabinetCard = (
     cabinet: Cabinet,
@@ -2348,10 +2410,12 @@ export default function PricingAndQuotationsPage() {
                         )}
                       </div>
 
+                      {/* Add controls remain below the existing cabinet cards. */}
                       <div className="mt-5 border-t pt-4">
                         <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-neutral-500">
                           Add another cabinet to {wall.name}
                         </p>
+
                         <div className="flex flex-wrap gap-2">
                           {(
                             ["BC", "DC", "WC", "TC", "Loft"] as CabinetBaseType[]
@@ -2394,6 +2458,7 @@ export default function PricingAndQuotationsPage() {
                               ))}
                             </select>
                           </label>
+
                           <p className="mt-2 text-xs text-neutral-500">
                             BC, DC and TC use the remaining floor length.
                             WC and Loft use the remaining upper length after
@@ -2425,6 +2490,7 @@ export default function PricingAndQuotationsPage() {
                   <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-neutral-500">
                     Add another island cabinet
                   </p>
+
                   <div className="flex flex-wrap gap-2">
                     {(
                       [
@@ -2647,6 +2713,7 @@ export default function PricingAndQuotationsPage() {
 
               <p className="mt-2 text-xs text-neutral-500">
                 The quantity is rounded up to complete 3m lengths.
+                These project-wide lighting items are charged once.
               </p>
             </div>
           </section>
@@ -2906,36 +2973,63 @@ export default function PricingAndQuotationsPage() {
 
             <div className="ml-auto max-w-md space-y-2 border-t pt-4 text-sm">
               <p className="flex justify-between">
-                Materials <strong>{money(customerGroupTotal(["materials"]))}</strong>
+                Materials
+                <strong>{money(customerGroupTotal(["materials"]))}</strong>
               </p>
+
               <p className="flex justify-between">
-                Hardware <strong>{money(customerGroupTotal(["hardware"]))}</strong>
+                Hardware
+                <strong>{money(customerGroupTotal(["hardware"]))}</strong>
               </p>
+
               <p className="flex justify-between">
-                Processing and fabrication <strong>{money(customerGroupTotal(["processing"]))}</strong>
+                Processing and fabrication
+                <strong>{money(customerGroupTotal(["processing"]))}</strong>
               </p>
+
               <p className="flex justify-between">
                 Worktops, glass and profiles
-                <strong>{money(customerGroupTotal(["worktop", "glass", "glass-profile"]))}</strong>
+                <strong>
+                  {money(
+                    customerGroupTotal([
+                      "worktop",
+                      "glass",
+                      "glass-profile",
+                    ])
+                  )}
+                </strong>
               </p>
+
               <p className="flex justify-between">
-                Accessories <strong>{money(customerGroupTotal(["accessory"]))}</strong>
+                Accessories
+                <strong>{money(customerGroupTotal(["accessory"]))}</strong>
               </p>
+
               <p className="flex justify-between">
-                Labour and installation <strong>{money(customerGroupTotal(["labour"]))}</strong>
+                Labour and installation
+                <strong>{money(customerGroupTotal(["labour"]))}</strong>
               </p>
+
               <p className="flex justify-between">
-                Transport <strong>{money(customerGroupTotal(["transport"]))}</strong>
+                Transport
+                <strong>{money(customerGroupTotal(["transport"]))}</strong>
               </p>
+
               <p className="flex justify-between">
-                Other services <strong>{money(customerGroupTotal(["service"]))}</strong>
+                Other services
+                <strong>{money(customerGroupTotal(["service"]))}</strong>
               </p>
+
               <p className="flex justify-between">
-                Markup <strong>{money(customerGroupTotal(["markup"]))}</strong>
+                Markup
+                <strong>{money(customerGroupTotal(["markup"]))}</strong>
               </p>
+
               <p className="flex justify-between">
-                Discount <strong>{money(customerGroupTotal(["discount"]))}</strong>
+                Discount
+                <strong>{money(customerGroupTotal(["discount"]))}</strong>
               </p>
+
               <p className="flex justify-between border-t pt-3 text-lg font-bold">
                 Grand total <strong>{money(grandTotal)}</strong>
               </p>
@@ -3008,11 +3102,13 @@ export default function PricingAndQuotationsPage() {
 
         <p className="text-xs text-neutral-500">
           Board nesting consolidates panels by selected material and
-          specified colour across all walls in the space. Saw kerf, grain
-          direction and workshop-specific cutting constraints are not
-          included. Worktop estimation assumes 840cm of 60cm-deep strips
-          per sheet. Aluminium glass profile is calculated using the
-          complete cabinet frame perimeter for each glass cabinet.
+          specified colour across all walls in the space. Drawer boxes
+          include 18mm sides, internal front and back, plus 4mm bottoms.
+          Saw kerf, grain direction and workshop-specific cutting
+          constraints are not included. Worktop estimation assumes 840cm
+          of 60cm-deep strips per sheet. Aluminium glass profile is
+          calculated using the complete cabinet frame perimeter for each
+          glass cabinet.
         </p>
       </div>
     </main>
