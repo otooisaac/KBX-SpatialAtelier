@@ -4,8 +4,8 @@ import {
   StandardFonts,
   rgb,
   type PDFFont,
-  type PDFImage,
   type PDFPage,
+  type PDFImage,
 } from "pdf-lib";
 
 export type KBXQuotationLine = {
@@ -47,8 +47,10 @@ export type KBXQuotationData = {
   projectLocation: string;
   preparedBy: string;
   lines: KBXQuotationLine[];
+  internalLines?: KBXQuotationLine[];
   spaces?: KBXQuotationSpace[];
   mainProjectCost?: number;
+  internalSubtotal?: number;
   accessoryTotal?: number;
   markup?: number;
   discount?: number;
@@ -76,83 +78,6 @@ const MARGIN = 40;
 const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2;
 const FOOTER_LIMIT = 54;
 
-/* -------------------------------------------------------
-   KBX LOGO
-   Loads public/kbx-logo.svg and converts it to PNG
-   because pdf-lib does not embed SVG files directly.
-------------------------------------------------------- */
-
-async function embedBrandLogo(pdf: PDFDocument): Promise<PDFImage | null> {
-  let objectUrl: string | null = null;
-
-  try {
-    const response = await fetch("/kbx-logo.svg", {
-      cache: "force-cache",
-    });
-
-    if (!response.ok) {
-      console.warn("KBX logo could not be loaded.");
-      return null;
-    }
-
-    const svgText = await response.text();
-
-    const svgBlob = new Blob([svgText], {
-      type: "image/svg+xml;charset=utf-8",
-    });
-
-    objectUrl = URL.createObjectURL(svgBlob);
-
-    const image = new Image();
-    image.decoding = "async";
-
-    await new Promise<void>((resolve, reject) => {
-      image.onload = () => resolve();
-      image.onerror = () => reject(new Error("Unable to load KBX SVG logo."));
-      image.src = objectUrl!;
-    });
-
-    const originalWidth = image.naturalWidth || 600;
-    const originalHeight = image.naturalHeight || 300;
-
-    const scale = 3;
-
-    const canvas = document.createElement("canvas");
-    canvas.width = originalWidth * scale;
-    canvas.height = originalHeight * scale;
-
-    const context = canvas.getContext("2d");
-
-    if (!context) {
-      throw new Error("Unable to create logo conversion canvas.");
-    }
-
-    context.clearRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(image, 0, 0, canvas.width, canvas.height);
-
-    const pngBlob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob((blob) => {
-        if (blob) {
-          resolve(blob);
-        } else {
-          reject(new Error("Unable to convert KBX logo to PNG."));
-        }
-      }, "image/png");
-    });
-
-    const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
-
-    return await pdf.embedPng(pngBytes);
-  } catch (error) {
-    console.error("KBX logo embedding failed:", error);
-    return null;
-  } finally {
-    if (objectUrl) {
-      URL.revokeObjectURL(objectUrl);
-    }
-  }
-}
-
 const GROUPS: Array<{ key: string; label: string }> = [
   { key: "materials", label: "MATERIALS AND BOARDS" },
   { key: "hardware", label: "HARDWARE AND FITTINGS" },
@@ -164,7 +89,7 @@ const GROUPS: Array<{ key: string; label: string }> = [
 ];
 
 const money = (value: number) =>
-  `GH¢ ${Number(value || 0).toLocaleString("en-GH", {
+  `GHS ${Number(value || 0).toLocaleString("en-GH", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
@@ -174,7 +99,7 @@ const amountOf = (line: KBXQuotationLine) =>
 
 const safeText = (value: unknown) =>
   String(value ?? "")
-    .replace(/₵/g, "GH¢")
+    .replace(/₵/g, "GHS ")
     .replace(/[–—]/g, "-")
     .replace(/×/g, "x")
     .replace(/•/g, "|")
@@ -206,10 +131,7 @@ function wrapText(
         for (const character of word) {
           const next = part + character;
 
-          if (
-            font.widthOfTextAtSize(next, fontSize) > maxWidth &&
-            part
-          ) {
+          if (font.widthOfTextAtSize(next, fontSize) > maxWidth && part) {
             lines.push(part);
             part = character;
           } else {
@@ -225,7 +147,6 @@ function wrapText(
   }
 
   if (current) lines.push(current);
-
   return lines.length ? lines : [""];
 }
 
@@ -238,13 +159,7 @@ function drawText(
   size = 8,
   color = TEXT
 ) {
-  page.drawText(safeText(value), {
-    x,
-    y,
-    size,
-    font,
-    color,
-  });
+  page.drawText(safeText(value), { x, y, size, font, color });
 }
 
 function drawRight(
@@ -269,47 +184,102 @@ function drawRight(
   );
 }
 
-/* -------------------------------------------------------
-   BRAND HEADER
-------------------------------------------------------- */
+async function embedBrandLogo(
+  pdf: PDFDocument
+): Promise<PDFImage | undefined> {
+  try {
+    const response = await fetch("/kbx-logo.svg", {
+      cache: "force-cache",
+    });
+
+    if (!response.ok) return undefined;
+
+    const svgText = await response.text();
+    const svgBlob = new Blob([svgText], {
+      type: "image/svg+xml;charset=utf-8",
+    });
+
+    const objectUrl = URL.createObjectURL(svgBlob);
+
+    try {
+      const imageElement = new Image();
+      imageElement.decoding = "async";
+
+      const imageLoaded = new Promise<void>((resolve, reject) => {
+        imageElement.onload = () => resolve();
+        imageElement.onerror = () =>
+          reject(new Error("Unable to decode KBX logo."));
+      });
+
+      imageElement.src = objectUrl;
+      await imageLoaded;
+
+      const canvas = document.createElement("canvas");
+      const scale = 3;
+
+      canvas.width =
+        Math.max(1, imageElement.naturalWidth || 600) * scale;
+
+      canvas.height =
+        Math.max(1, imageElement.naturalHeight || 240) * scale;
+
+      const context = canvas.getContext("2d");
+
+      if (!context) return undefined;
+
+      context.drawImage(
+        imageElement,
+        0,
+        0,
+        canvas.width,
+        canvas.height
+      );
+
+      const pngData = canvas.toDataURL("image/png");
+
+      return await pdf.embedPng(pngData);
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  } catch (error) {
+    console.warn(
+      "KBX logo could not be embedded in the quotation PDF:",
+      error
+    );
+
+    return undefined;
+  }
+}
 
 function drawBrandHeader(
   page: PDFPage,
   bold: PDFFont,
   regular: PDFFont,
   title: string,
-  logo: PDFImage | null
+  logo?: PDFImage
 ) {
-  const center = PAGE_WIDTH / 2;
-
   if (logo) {
-    const maxLogoWidth = 145;
-    const maxLogoHeight = 39;
+    const maxWidth = 112;
+    const maxHeight = 42;
 
     const scale = Math.min(
-      maxLogoWidth / logo.width,
-      maxLogoHeight / logo.height
+      maxWidth / logo.width,
+      maxHeight / logo.height
     );
 
-    const logoWidth = logo.width * scale;
-    const logoHeight = logo.height * scale;
+    const width = logo.width * scale;
+    const height = logo.height * scale;
 
     page.drawImage(logo, {
-      x: center - logoWidth / 2,
-      y: PAGE_HEIGHT - 48 - logoHeight,
-      width: logoWidth,
-      height: logoHeight,
+      x: (PAGE_WIDTH - width) / 2,
+      y: PAGE_HEIGHT - 76,
+      width,
+      height,
     });
   } else {
-    drawText(
-      page,
-      "KBX",
-      center - 25,
-      PAGE_HEIGHT - 44,
-      bold,
-      21,
-      DARK
-    );
+    const center = PAGE_WIDTH / 2;
+
+    drawText(page, "KBX", center - 25, PAGE_HEIGHT - 44, bold, 21, DARK);
 
     drawText(
       page,
@@ -389,12 +359,9 @@ function createPage(
   bold: PDFFont,
   title: string,
   pageNumber: number,
-  logo: PDFImage | null
+  logo?: PDFImage
 ) {
-  const page = document.addPage([
-    PAGE_WIDTH,
-    PAGE_HEIGHT,
-  ]);
+  const page = document.addPage([PAGE_WIDTH, PAGE_HEIGHT]);
 
   drawBrandHeader(page, bold, regular, title, logo);
   drawFooter(page, regular, pageNumber);
@@ -408,15 +375,7 @@ function drawSectionHeading(
   y: number,
   bold: PDFFont
 ) {
-  drawText(
-    page,
-    label.toUpperCase(),
-    MARGIN,
-    y,
-    bold,
-    8.5,
-    RED
-  );
+  drawText(page, label.toUpperCase(), MARGIN, y, bold, 8.5, RED);
 
   page.drawLine({
     start: { x: MARGIN, y: y - 5 },
@@ -448,25 +407,8 @@ function drawInfoBox(
     borderWidth: 0.5,
   });
 
-  drawText(
-    page,
-    label.toUpperCase(),
-    x + 7,
-    y - 5,
-    bold,
-    6,
-    MUTED
-  );
-
-  drawText(
-    page,
-    value || "N/A",
-    x + 7,
-    y - 18,
-    regular,
-    7.5,
-    DARK
-  );
+  drawText(page, label.toUpperCase(), x + 7, y - 5, bold, 6, MUTED);
+  drawText(page, value || "N/A", x + 7, y - 18, regular, 7.5, DARK);
 }
 
 function drawTableHeader(
@@ -526,10 +468,9 @@ function safeFilename(value: string) {
 }
 
 function downloadPdf(bytes: Uint8Array, filename: string) {
-  const blob = new Blob(
-    [bytes as BlobPart],
-    { type: "application/pdf" }
-  );
+  const blob = new Blob([bytes as BlobPart], {
+    type: "application/pdf",
+  });
 
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -545,19 +486,11 @@ function downloadPdf(bytes: Uint8Array, filename: string) {
 }
 
 function sumLines(lines: KBXQuotationLine[]) {
-  return lines.reduce(
-    (total, line) => total + amountOf(line),
-    0
-  );
+  return lines.reduce((total, line) => total + amountOf(line), 0);
 }
 
-function groupTotal(
-  lines: KBXQuotationLine[],
-  group: string
-) {
-  return sumLines(
-    lines.filter((line) => line.group === group)
-  );
+function groupTotal(lines: KBXQuotationLine[], group: string) {
+  return sumLines(lines.filter((line) => line.group === group));
 }
 
 function orderedGroups(lines: KBXQuotationLine[]) {
@@ -571,6 +504,7 @@ function orderedGroups(lines: KBXQuotationLine[]) {
     "discount",
   ];
 
+  // Array.from avoids the Set spread compatibility error.
   const unknown = Array.from(
     new Set(
       lines
@@ -651,7 +585,10 @@ function drawLineRow(
   y: number,
   regular: PDFFont,
   bold: PDFFont,
-  options: { customer?: boolean } = {}
+  options: {
+    customer?: boolean;
+    pageBreak?: () => void;
+  } = {}
 ) {
   const description = [
     line.description,
@@ -691,10 +628,10 @@ function drawLineRow(
     6.8
   );
 
-  descriptionLines.forEach((lineText, index) => {
+  descriptionLines.forEach((text, index) => {
     drawText(
       page,
-      lineText,
+      text,
       MARGIN + 29,
       y - 13 - index * 9,
       regular,
@@ -769,10 +706,7 @@ function drawLineRow(
 
   page.drawLine({
     start: { x: MARGIN, y: y - rowHeight },
-    end: {
-      x: PAGE_WIDTH - MARGIN,
-      y: y - rowHeight,
-    },
+    end: { x: PAGE_WIDTH - MARGIN, y: y - rowHeight },
     thickness: 0.3,
     color: BORDER,
   });
@@ -833,9 +767,7 @@ function drawTotalsRow(
 
   drawRight(
     page,
-    `${options.negative ? "-" : ""}${money(
-      Math.abs(amount)
-    )}`,
+    `${options.negative ? "-" : ""}${money(Math.abs(amount))}`,
     PAGE_WIDTH - MARGIN,
     y,
     font,
@@ -953,12 +885,7 @@ function drawPaymentTerms(
   regular: PDFFont,
   bold: PDFFont
 ) {
-  y = drawSectionHeading(
-    page,
-    "Payment terms",
-    y,
-    bold
-  );
+  y = drawSectionHeading(page, "Payment terms", y, bold);
 
   const gap = 10;
   const width = (CONTENT_WIDTH - gap) / 2;
@@ -1042,10 +969,6 @@ function drawPaymentTerms(
   return y - height - 13;
 }
 
-/* -------------------------------------------------------
-   INTERNAL COSTING PDF
-------------------------------------------------------- */
-
 export async function generateInternalCostingPdf(
   data: KBXQuotationData
 ) {
@@ -1060,8 +983,6 @@ export async function generateInternalCostingPdf(
 
   const regular = await pdf.embedFont(StandardFonts.Helvetica);
   const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
-
-  // Load the actual KBX SVG logo once for this PDF.
   const logo = await embedBrandLogo(pdf);
 
   let pageNumber = 1;
@@ -1119,20 +1040,10 @@ export async function generateInternalCostingPdf(
     bold
   );
 
-  y = drawClientDetails(
-    page,
-    data,
-    y,
-    regular,
-    bold
-  );
+  y = drawClientDetails(page, data, y, regular, bold);
 
   const columns = [
-    {
-      x: MARGIN,
-      width: 24,
-      label: "NO.",
-    },
+    { x: MARGIN, width: 24, label: "NO." },
     {
       x: MARGIN + 24,
       width: 220,
@@ -1217,10 +1128,7 @@ export async function generateInternalCostingPdf(
 
       for (const line of grouped) {
         const wrapped = wrapText(
-          [
-            line.description,
-            line.dimensions,
-          ]
+          [line.description, line.dimensions]
             .filter(Boolean)
             .join(" | "),
           regular,
@@ -1249,7 +1157,6 @@ export async function generateInternalCostingPdf(
     }
   };
 
-  // Keep every room or space separately itemised.
   if (data.spaces?.length) {
     for (const space of data.spaces) {
       ensureRoom(58);
@@ -1304,6 +1211,8 @@ export async function generateInternalCostingPdf(
     );
   }
 
+  const internalLines = data.internalLines ?? data.lines;
+
   const commercialGroups = [
     "labour",
     "transport",
@@ -1312,7 +1221,7 @@ export async function generateInternalCostingPdf(
     "discount",
   ];
 
-  const commercialLines = data.lines.filter(
+  const commercialLines = internalLines.filter(
     (line) => commercialGroups.includes(line.group)
   );
 
@@ -1368,30 +1277,30 @@ export async function generateInternalCostingPdf(
 
   const accessoryTotal =
     data.accessoryTotal ??
-    groupTotal(data.lines, "accessory");
+    groupTotal(internalLines, "accessory");
 
   const labourTotal =
     data.labourTotal ??
-    groupTotal(data.lines, "labour");
+    groupTotal(internalLines, "labour");
 
   const transportTotal =
     data.transportTotal ??
-    groupTotal(data.lines, "transport");
+    groupTotal(internalLines, "transport");
 
   const serviceTotal =
     data.serviceTotal ??
-    groupTotal(data.lines, "service");
+    groupTotal(internalLines, "service");
 
   const markup =
     data.markup ??
-    groupTotal(data.lines, "markup");
+    groupTotal(internalLines, "markup");
 
   const discount =
     data.discount ??
-    Math.abs(groupTotal(data.lines, "discount"));
+    Math.abs(groupTotal(internalLines, "discount"));
 
   const subtotal =
-    data.subtotal ??
+    data.internalSubtotal ??
     (
       itemSubtotal +
       accessoryTotal +
@@ -1502,12 +1411,7 @@ export async function generateInternalCostingPdf(
     );
   }
 
-  y = drawFinalTotal(
-    page,
-    grandTotal,
-    y,
-    bold
-  );
+  y = drawFinalTotal(page, grandTotal, y, bold);
 
   if (y < 95) {
     pageNumber += 1;
@@ -1542,10 +1446,6 @@ export async function generateInternalCostingPdf(
   );
 }
 
-/* -------------------------------------------------------
-   CUSTOMER QUOTATION PDF
-------------------------------------------------------- */
-
 export async function generateCustomerQuotationPdf(
   data: KBXQuotationData
 ) {
@@ -1560,8 +1460,6 @@ export async function generateCustomerQuotationPdf(
 
   const regular = await pdf.embedFont(StandardFonts.Helvetica);
   const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
-
-  // Load the actual KBX SVG logo once for this PDF.
   const logo = await embedBrandLogo(pdf);
 
   let pageNumber = 1;
@@ -1619,13 +1517,7 @@ export async function generateCustomerQuotationPdf(
     bold
   );
 
-  y = drawClientDetails(
-    page,
-    data,
-    y,
-    regular,
-    bold
-  );
+  y = drawClientDetails(page, data, y, regular, bold);
 
   y = drawSectionHeading(
     page,
@@ -1669,11 +1561,7 @@ export async function generateCustomerQuotationPdf(
   );
 
   const columns = [
-    {
-      x: MARGIN,
-      width: 24,
-      label: "NO.",
-    },
+    { x: MARGIN, width: 24, label: "NO." },
     {
       x: MARGIN + 24,
       width: 267,
@@ -1740,6 +1628,7 @@ export async function generateCustomerQuotationPdf(
       );
 
       y = PAGE_HEIGHT - 125;
+
       drawHeader();
     }
 
@@ -1779,6 +1668,7 @@ export async function generateCustomerQuotationPdf(
         );
 
         y = PAGE_HEIGHT - 125;
+
         drawHeader();
       }
 
@@ -1793,146 +1683,58 @@ export async function generateCustomerQuotationPdf(
     }
   };
 
-  // Keep itemised lines grouped by category and by room.
-  if (data.spaces?.length) {
-    for (const space of data.spaces) {
-      if (y < 100) {
-        pageNumber += 1;
+  // The customer document intentionally uses the concise top-level quote only.
+  // Detailed room-by-room costing remains available in the internal PDF.
+  drawCustomerGroups(data.lines);
 
-        page = createPage(
-          pdf,
-          regular,
-          bold,
-          "Project Quotation",
-          pageNumber,
-          logo
-        );
+  const packageTotal = sumLines(
+    data.lines.filter(
+      (line) => line.group === "materials"
+    )
+  );
 
-        y = PAGE_HEIGHT - 125;
-        drawHeader();
-      }
+  const worktopTotal = sumLines(
+    data.lines.filter(
+      (line) => line.group === "worktop"
+    )
+  );
 
-      y = drawGroupHeading(
-        page,
-        `${space.name} - ${space.projectType}`,
-        y,
-        bold
-      );
-
-      drawCustomerGroups(space.lines);
-
-      if (space.notes) {
-        const noteHeight =
-          22 +
-          Math.min(
-            8,
-            wrapText(
-              space.notes,
-              regular,
-              6.8,
-              CONTENT_WIDTH - 12
-            ).length
-          ) *
-            9;
-
-        if (y - noteHeight < FOOTER_LIMIT) {
-          pageNumber += 1;
-
-          page = createPage(
-            pdf,
-            regular,
-            bold,
-            "Project Quotation",
-            pageNumber,
-            logo
-          );
-
-          y = PAGE_HEIGHT - 125;
-          drawHeader();
-        }
-
-        y = drawWrappedNote(
-          page,
-          `${space.name} layout and cabinet specifications`,
-          space.notes,
-          y,
-          regular,
-          bold
-        );
-      }
-    }
-  } else {
-    drawCustomerGroups(data.lines);
-  }
-
-  const labourTotal =
-    data.labourTotal ??
-    groupTotal(data.lines, "labour");
-
-  const transportTotal =
-    data.transportTotal ??
-    groupTotal(data.lines, "transport");
-
-  const serviceTotal =
-    data.serviceTotal ??
-    groupTotal(data.lines, "service");
-
-  const markup =
-    data.markup ??
-    groupTotal(data.lines, "markup");
-
-  const discount =
-    data.discount ??
-    Math.abs(groupTotal(data.lines, "discount"));
-
-  const itemSubtotal = data.spaces?.length
-    ? sumLines(
-        data.spaces.flatMap((space) => space.lines)
-      )
-    : sumLines(
-        data.lines.filter((line) =>
-          orderedGroups(data.lines).some(
-            (group) => group.key === line.group
-          )
-        )
-      );
+  const accessoryTotal = sumLines(
+    data.lines.filter(
+      (line) => line.group === "accessory"
+    )
+  );
 
   const subtotal =
     data.subtotal ??
-    (
-      itemSubtotal +
-      labourTotal +
-      transportTotal +
-      serviceTotal +
-      markup
-    );
+    (packageTotal + worktopTotal + accessoryTotal);
 
   const grandTotal = Number(
-    data.grandTotal ?? subtotal - discount
+    data.grandTotal ?? subtotal
   );
 
   const summaryRows: Array<
     [string, number, boolean?]
   > = [
     [
-      "Itemised materials, hardware, fabrication and accessories",
-      itemSubtotal,
+      "Materials, fabrication, hardware and project costs",
+      packageTotal,
     ],
-    ...(labourTotal
-      ? [["Labour and installation", labourTotal] as [string, number]]
+    ...(worktopTotal
+      ? [
+          [
+            "Stone worktop supply",
+            worktopTotal,
+          ] as [string, number],
+        ]
       : []),
-    ...(transportTotal
-      ? [["Transport", transportTotal] as [string, number]]
-      : []),
-    ...(serviceTotal
-      ? [["Other services", serviceTotal] as [string, number]]
-      : []),
-    ...(markup
-      ? [["Markup", markup] as [string, number]]
-      : []),
-    ["Subtotal before discount", subtotal, true],
-    ...(discount
-      ? [["Discount", discount, false] as [string, number, boolean]]
+    ...(accessoryTotal
+      ? [
+          [
+            "Selected accessories",
+            accessoryTotal,
+          ] as [string, number],
+        ]
       : []),
   ];
 
