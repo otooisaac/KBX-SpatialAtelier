@@ -81,6 +81,42 @@ type Space = {
 
 type CostLine = KBXQuotationLine & { group: string };
 
+type SavedQuotation = {
+  id: string;
+  quotation_number: string;
+  client_name: string;
+  project_name: string;
+  grand_total: number;
+  current_version: number;
+  status: string;
+  updated_at: string;
+};
+
+type QuotationEditorSnapshot = {
+  spaces: Space[];
+  clientName: string;
+  clientPhone: string;
+  clientEmail: string;
+  projectName: string;
+  projectLocation: string;
+  preparedBy: string;
+  quotationNumber: string;
+  issueDate: string;
+  commencement: string;
+  duration: string;
+  notes: string;
+  labour: number;
+  transport: number;
+  otherService: number;
+  markupPercent: number;
+  discountPercent: number;
+  includeStone: boolean;
+  ledLength: number;
+  ledStrip: boolean;
+  ledCase: boolean;
+  ledCable: boolean;
+};
+
 type SpaceCalculation = {
   space: Space;
   lines: CostLine[];
@@ -131,6 +167,9 @@ const baseType = (type: CabinetType): CabinetBaseType =>
 
 const isFloorType = (type: CabinetType) =>
   ["BC", "DC", "TC"].includes(baseType(type));
+
+const isUpperType = (type: CabinetType) =>
+  ["WC", "Loft"].includes(baseType(type));
 
 const defaultWall = (): Wall => ({
   id: uid(),
@@ -200,15 +239,10 @@ const defaultSpace = (name = "Kitchen"): Space => {
   return space;
 };
 
-/**
- * Calculate the remaining width for a wall cabinet.
- * A remaining cabinet is excluded from the calculation so its width
- * automatically adjusts whenever other cabinets are added or edited.
- */
 function getRemainingWidth(
   space: Space,
   wallId: string,
-  level: "floor" | "wc" | "loft"
+  level: "floor" | "upper" | "loft"
 ) {
   const wall = space.walls.find((item) => item.id === wallId);
   if (!wall) return 0;
@@ -238,17 +272,20 @@ function getRemainingWidth(
       0
     );
 
-  const upperType = level === "loft" ? "Loft" : "WC";
-  const upperRun = assigned
-    .filter((cabinet) => baseType(cabinet.type) === upperType)
+  // WC and Loft are separate vertical runs. A Loft can sit directly above
+  // a WC cabinet without consuming the WC cabinet's horizontal allocation.
+  const allocatedRun = assigned
+    .filter((cabinet) =>
+      level === "loft"
+        ? baseType(cabinet.type) === "Loft"
+        : baseType(cabinet.type) === "WC"
+    )
     .reduce(
       (total, cabinet) => total + cabinet.width * cabinet.quantity,
       0
     );
 
-  // WC and Loft are separate vertical levels. Each may use the full
-  // upper run remaining after tall cabinets (TC) are accounted for.
-  return Math.max(0, wall.length - tcRun - upperRun);
+  return Math.max(0, wall.length - tcRun - allocatedRun);
 }
 
 function effectiveCabinetWidth(space: Space, cabinet: Cabinet) {
@@ -259,8 +296,8 @@ function effectiveCabinetWidth(space: Space, cabinet: Cabinet) {
     cabinet.wallId,
     baseType(cabinet.type) === "Loft"
       ? "loft"
-      : baseType(cabinet.type) === "WC"
-        ? "wc"
+      : isUpperType(cabinet.type)
+        ? "upper"
         : "floor"
   );
 }
@@ -288,9 +325,14 @@ const parseBoardDimensions = (raw?: string) => {
 
   const cm = value.match(/([\d.]+)\s*cm\s*x\s*([\d.]+)\s*cm/);
 
-  return cm
-    ? { width: Number(cm[1]), height: Number(cm[2]) }
-    : { width: 244, height: 122 };
+  if (cm) {
+    return {
+      width: Number(cm[1]),
+      height: Number(cm[2]),
+    };
+  }
+
+  return { width: 244, height: 122 };
 };
 
 const makeLine = (
@@ -312,7 +354,8 @@ const makeLine = (
 
 /**
  * First-fit decreasing guillotine nesting.
- * Panels are centimetres. Offcuts are reused within each material/colour group.
+ * Panel dimensions are in centimetres.
+ * Offcuts are reused within each material/colour group.
  */
 function countSheets(
   rectangles: Array<{ w: number; h: number }>,
@@ -432,16 +475,23 @@ function calculateSpace(
     ledCase: boolean;
     ledCable: boolean;
     ledLength: number;
-    includeScrews: boolean;
+    includeProjectAllowances: boolean;
   }
 ): SpaceCalculation {
   const lines: CostLine[] = [];
 
   const cabinets = space.cabinets
-    .map((cabinet) => ({
-      ...cabinet,
-      width: effectiveCabinetWidth(space, cabinet),
-    }))
+    .map((cabinet) => {
+      const type = baseType(cabinet.type);
+      return {
+        ...cabinet,
+        width: effectiveCabinetWidth(space, cabinet),
+        // DC units are drawer-only: no hinged doors, glass or shelves.
+        doors: type === "DC" ? 0 : cabinet.doors,
+        glassDoors: ["BC", "DC"].includes(type) ? 0 : cabinet.glassDoors,
+        shelves: type === "DC" ? 0 : cabinet.shelves,
+      };
+    })
     .filter(
       (cabinet) =>
         cabinet.width > 0 &&
@@ -467,9 +517,13 @@ function calculateSpace(
     quantity: number,
     customColour = ""
   ) => {
-    if (!item || width <= 0 || height <= 0) return;
+    if (!item || width <= 0 || height <= 0 || quantity <= 0) return;
 
-    const colour = customColour.trim() || item.colour?.trim() || "Unspecified colour";
+    const colour =
+      customColour.trim() ||
+      item.colour?.trim() ||
+      "Unspecified colour";
+
     const key = `${item.id}::${colour.toLowerCase()}`;
 
     const group = boardGroups.get(key) || {
@@ -485,9 +539,9 @@ function calculateSpace(
     boardGroups.set(key, group);
   };
 
-  let baseRun = 0;
   let dcDrawerCount = 0;
   let tcRun = 0;
+  let upperRun = 0;
   let hingePacks = 0;
   let shelfPins = 0;
   let legSets = 0;
@@ -529,11 +583,12 @@ function calculateSpace(
       ["back", "4mm"]
     );
 
+    // Two sides, top and bottom.
     const carcassPanels = [
       { w: depth, h: height },
       { w: depth, h: height },
-      { w: depth, h: width },
-      { w: depth, h: width },
+      { w: width, h: depth },
+      { w: width, h: depth },
     ];
 
     for (
@@ -541,7 +596,7 @@ function calculateSpace(
       shelf < Math.max(0, Math.floor(cabinet.shelves));
       shelf++
     ) {
-      carcassPanels.push({ w: depth, h: width });
+      carcassPanels.push({ w: width, h: depth });
     }
 
     for (const panel of carcassPanels) {
@@ -559,6 +614,7 @@ function calculateSpace(
     const glassDoors = Math.max(0, Math.floor(cabinet.glassDoors));
     const drawers = Math.max(0, Math.floor(cabinet.drawers));
 
+    // Visible wooden doors.
     for (let door = 0; door < woodenDoors; door++) {
       addPanel(
         fronts,
@@ -570,6 +626,7 @@ function calculateSpace(
       );
     }
 
+    // Visible drawer fronts.
     for (let drawer = 0; drawer < drawers; drawer++) {
       addPanel(
         fronts,
@@ -581,18 +638,52 @@ function calculateSpace(
       );
     }
 
+    // Drawer-box components: two sides, internal front and back.
+    // The visible drawer front is calculated separately above.
+    if (drawers > 0) {
+      const drawerWidth = Math.max(1, width / drawers - 8);
+      const drawerDepth = Math.max(1, depth - 8);
+      const drawerHeight = 12;
+
+      for (let drawer = 0; drawer < drawers; drawer++) {
+        addPanel(
+          carcass,
+          drawerDepth,
+          drawerHeight,
+          "18mm drawer-box sides",
+          quantity * 2,
+          colour
+        );
+
+        addPanel(
+          carcass,
+          drawerWidth,
+          drawerHeight,
+          "18mm drawer-box front and back",
+          quantity * 2,
+          colour
+        );
+
+        addPanel(
+          back,
+          drawerWidth,
+          drawerDepth,
+          "4mm drawer-box bottoms",
+          quantity,
+          colour
+        );
+      }
+    }
+
+    // Cabinet rear panel.
     addPanel(
       back,
       width,
       height,
-      "4mm back panels",
+      "4mm cabinet back panels",
       quantity,
       colour
     );
-
-    if (type === "BC" || type === "DC") {
-      baseRun += width * quantity;
-    }
 
     if (type === "DC") {
       dcDrawerCount += drawers * quantity;
@@ -600,8 +691,14 @@ function calculateSpace(
     }
 
     if (type === "TC") tcRun += width * quantity;
+    if (type === "WC" || type === "Loft") {
+      upperRun += width * quantity;
+    }
 
-    if (type !== "WC" && type !== "Loft") legSets += quantity;
+    // All floor/tall cabinet types receive legs; WC and Loft are wall-hung.
+    if (type !== "WC" && type !== "Loft") {
+      legSets += quantity;
+    }
 
     shelfPins +=
       Math.max(0, Math.floor(cabinet.shelves)) * 4 * quantity;
@@ -633,9 +730,7 @@ function calculateSpace(
       glassArea +=
         (glassWidth * height * glassDoors * quantity) / 10000;
 
-      // One complete rectangular frame per cabinet, not one frame per door.
-      // Example: 70cm wide × 90cm high = 3.2m per cabinet.
-      // Quantity 2 = 6.4m, requiring 3 lengths of 3m.
+      // One complete rectangular frame per cabinet.
       glassProfileMetres +=
         (2 * (width + height) * quantity) / 100;
     }
@@ -664,14 +759,14 @@ function calculateSpace(
         0
       );
 
-    const wcRun = wallCabinets
+    const upperWallRun = wallCabinets
       .filter((cabinet) => baseType(cabinet.type) === "WC")
       .reduce(
         (total, cabinet) => total + cabinet.width * cabinet.quantity,
         0
       );
 
-    const loftRun = wallCabinets
+    const loftWallRun = wallCabinets
       .filter((cabinet) => baseType(cabinet.type) === "Loft")
       .reduce(
         (total, cabinet) => total + cabinet.width * cabinet.quantity,
@@ -686,21 +781,20 @@ function calculateSpace(
 
     const upperAvailable = Math.max(0, wall.length - tcWallRun);
 
-    if (wcRun > upperAvailable + 0.001) {
+    if (upperWallRun > upperAvailable + 0.001) {
       layoutWarnings.push(
-        `${wall.name}: WC cabinets occupy ${wcRun.toFixed(1)}cm, exceeding the ${upperAvailable.toFixed(1)}cm upper run available after TC.`
+        `${wall.name}: WC cabinets occupy ${upperWallRun.toFixed(1)}cm, exceeding the ${upperAvailable.toFixed(1)}cm available after TC.`
       );
     }
 
-    if (loftRun > upperAvailable + 0.001) {
+    if (loftWallRun > upperAvailable + 0.001) {
       layoutWarnings.push(
-        `${wall.name}: Loft cabinets occupy ${loftRun.toFixed(1)}cm, exceeding the ${upperAvailable.toFixed(1)}cm loft run available after TC.`
+        `${wall.name}: Loft cabinets occupy ${loftWallRun.toFixed(1)}cm, exceeding the ${upperAvailable.toFixed(1)}cm available after TC.`
       );
     }
   }
 
-  // All wall divisions are kept separate in the layout.
-  // Board nesting is consolidated by selected board and colour across the space.
+  // Consolidate board requirements by selected material and colour.
   for (const group of Array.from(boardGroups.values())) {
     const dimensions = parseBoardDimensions(group.item.dimensions);
 
@@ -709,6 +803,8 @@ function calculateSpace(
       dimensions.width,
       dimensions.height
     );
+
+    if (sheets <= 0) continue;
 
     lines.push(
       makeLine(
@@ -721,12 +817,10 @@ function calculateSpace(
       )
     );
 
-    if (sheets > 0) {
-      lines.push(
-        makeLine("Board cutting", sheets, "board(s)", 20, "processing"),
-        makeLine("Board grooving", sheets, "board(s)", 10, "processing")
-      );
-    }
+    lines.push(
+      makeLine("Board cutting", sheets, "board(s)", 20, "processing"),
+      makeLine("Board grooving", sheets, "board(s)", 10, "processing")
+    );
   }
 
   const edgingMetres = cabinets.reduce(
@@ -900,20 +994,32 @@ function calculateSpace(
       findItem(catalogue, ["glass", "40"]) ||
       findItem(catalogue, ["glass"]);
 
-    const glassSheets = Math.ceil(glassArea / 0.96);
+    const glassDimensions = parseBoardDimensions(
+      glass?.dimensions || "40 × 280 cm"
+    );
+
+    const glassSheetArea =
+      (glassDimensions.width * glassDimensions.height) / 10000;
+
+    const glassSheets =
+      glassSheetArea > 0
+        ? Math.ceil(glassArea / glassSheetArea)
+        : 0;
 
     lines.push(
       makeLine(
-        "Glass doors (40 × 240cm stock)",
+        "Glass doors",
         glassSheets,
         "sheet(s)",
         glass ? itemPrice(glass) : 350,
         "glass",
-        "40 × 240 cm"
+        `${glassDimensions.width} × ${glassDimensions.height} cm`
       )
     );
 
-    const profile = findItem(catalogue, ["aluminium", "glass"]);
+    const profile =
+      findItem(catalogue, ["aluminium", "glass"]) ||
+      findItem(catalogue, ["glass", "profile"]);
 
     lines.push(
       makeLine(
@@ -926,27 +1032,28 @@ function calculateSpace(
     );
   }
 
-  const ledUnits = Math.ceil(settings.ledLength / 3);
+  // Project-wide lighting and screw allowances are applied only once.
+  if (settings.includeProjectAllowances) {
+    const ledUnits = Math.ceil(settings.ledLength / 3);
 
-  if (settings.ledStrip && ledUnits > 0) {
-    lines.push(
-      makeLine("LED light strip (3m)", ledUnits, "unit(s)", 80, "hardware")
-    );
-  }
+    if (settings.ledStrip && ledUnits > 0) {
+      lines.push(
+        makeLine("LED light strip (3m)", ledUnits, "unit(s)", 80, "hardware")
+      );
+    }
 
-  if (settings.ledCase && ledUnits > 0) {
-    lines.push(
-      makeLine("LED strip case (3m)", ledUnits, "unit(s)", 80, "hardware")
-    );
-  }
+    if (settings.ledCase && ledUnits > 0) {
+      lines.push(
+        makeLine("LED strip case (3m)", ledUnits, "unit(s)", 80, "hardware")
+      );
+    }
 
-  if (settings.ledCable && ledUnits > 0) {
-    lines.push(
-      makeLine("LED cable (3m)", ledUnits, "unit(s)", 30, "hardware")
-    );
-  }
+    if (settings.ledCable && ledUnits > 0) {
+      lines.push(
+        makeLine("LED cable (3m)", ledUnits, "unit(s)", 30, "hardware")
+      );
+    }
 
-  if (settings.includeScrews) {
     lines.push(
       makeLine("Project screws allowance", 1, "project", 200, "hardware")
     );
@@ -986,6 +1093,7 @@ function calculateSpace(
     }
   }
 
+  // Every selected accessory remains its own separate costing line.
   Object.entries(space.accessories).forEach(([id, quantity]) => {
     const item = catalogue.find(
       (catalogueItem) => catalogueItem.id === id
@@ -1027,12 +1135,6 @@ function calculateSpace(
   };
 }
 
-/**
- * Keep every calculated item as its own quotation line.
- * The customer quotation is ordered by category, with materials first.
- * Commercial adjustments are also shown separately rather than hidden
- * inside a single cabinetry package amount.
- */
 function buildCustomerLines(
   sourceLines: CostLine[],
   adjustments: {
@@ -1043,6 +1145,7 @@ function buildCustomerLines(
     discount?: number;
   } = {}
 ): CostLine[] {
+  // Materials must always appear first in the customer quotation.
   const groupOrder = [
     "materials",
     "hardware",
@@ -1066,15 +1169,36 @@ function buildCustomerLines(
     amount: number;
     group: string;
   }> = [
-    { description: "Labour and installation", amount: adjustments.labour || 0, group: "labour" },
-    { description: "Transport", amount: adjustments.transport || 0, group: "transport" },
-    { description: "Other services", amount: adjustments.service || 0, group: "service" },
-    { description: "Markup", amount: adjustments.markup || 0, group: "markup" },
-    { description: "Discount", amount: -(adjustments.discount || 0), group: "discount" },
+    {
+      description: "Labour and installation",
+      amount: adjustments.labour || 0,
+      group: "labour",
+    },
+    {
+      description: "Transport",
+      amount: adjustments.transport || 0,
+      group: "transport",
+    },
+    {
+      description: "Other services",
+      amount: adjustments.service || 0,
+      group: "service",
+    },
+    {
+      description: "Markup",
+      amount: adjustments.markup || 0,
+      group: "markup",
+    },
+    {
+      description: "Discount",
+      amount: -(adjustments.discount || 0),
+      group: "discount",
+    },
   ];
 
   for (const item of additionalLines) {
     if (item.amount === 0) continue;
+
     result.push(
       makeLine(item.description, 1, "item", item.amount, item.group)
     );
@@ -1097,7 +1221,7 @@ export default function PricingAndQuotationsPage() {
   const [activeSpaceId, setActiveSpaceId] = useState("");
 
   const [tab, setTab] = useState<
-    "project" | "layout" | "materials" | "costing" | "quotation"
+    "project" | "layout" | "materials" | "costing" | "quotation" | "history"
   >("project");
 
   const [clientName, setClientName] = useState("");
@@ -1133,6 +1257,11 @@ export default function PricingAndQuotationsPage() {
 
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [savedQuotations, setSavedQuotations] = useState<SavedQuotation[]>([]);
+  const [savedQuotationsLoading, setSavedQuotationsLoading] = useState(false);
+  const [savingQuotation, setSavingQuotation] = useState(false);
+  const [currentQuotationId, setCurrentQuotationId] = useState<string | null>(null);
+  const [currentQuotationVersion, setCurrentQuotationVersion] = useState(0);
 
   const activeSpace =
     spaces.find((space) => space.id === activeSpaceId) || spaces[0];
@@ -1196,6 +1325,30 @@ export default function PricingAndQuotationsPage() {
     };
   }, []);
 
+  const loadSavedQuotations = useCallback(async () => {
+    setSavedQuotationsLoading(true);
+    try {
+      const response = await fetch("/api/admin/quotations", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      const result = await response.json();
+      if (!response.ok || !result?.success) {
+        throw new Error(result?.error || "Unable to load saved quotations.");
+      }
+      setSavedQuotations(Array.isArray(result.quotations) ? result.quotations : []);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Unable to load saved quotations.");
+    } finally {
+      setSavedQuotationsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadSavedQuotations();
+  }, [loadSavedQuotations]);
+
   const calculations = useMemo(
     () =>
       spaces.map((space, index) =>
@@ -1205,7 +1358,7 @@ export default function PricingAndQuotationsPage() {
           ledCase,
           ledCable,
           ledLength,
-          includeScrews: index === 0,
+          includeProjectAllowances: index === 0,
         })
       ),
     [
@@ -1313,11 +1466,6 @@ export default function PricingAndQuotationsPage() {
     }));
   };
 
-  /**
-   * Add a cabinet using the exact remaining width.
-   * Existing remaining cabinet on the same level is replaced.
-   * Its width will continue to adjust as other cabinets are edited.
-   */
   const addRemainingCabinet = (
     type: CabinetBaseType,
     wallId: string
@@ -1325,15 +1473,19 @@ export default function PricingAndQuotationsPage() {
     if (!activeSpace) return;
 
     const level =
-      type === "Loft" ? "loft" : type === "WC" ? "wc" : "floor";
+      baseType(type) === "Loft"
+        ? "loft"
+        : isUpperType(type)
+          ? "upper"
+          : "floor";
     const remaining = getRemainingWidth(activeSpace, wallId, level);
 
     if (remaining <= 0) {
       setMessage(
         level === "loft"
-          ? "There is no remaining Loft-level width after TC and existing Loft cabinets."
-          : level === "wc"
-            ? "There is no remaining WC-level width after TC and existing WC cabinets."
+          ? "There is no remaining Loft run after the TC allocation and existing Loft cabinets."
+          : level === "upper"
+            ? "There is no remaining WC run after the TC allocation and existing WC cabinets."
             : "There is no remaining floor length on this wall."
       );
       return;
@@ -1343,10 +1495,10 @@ export default function PricingAndQuotationsPage() {
 
     cabinet.name =
       level === "loft"
-        ? "Remaining Loft-level length"
-        : level === "wc"
-          ? "Remaining WC-level length"
-          : "Remaining floor length";
+        ? `Remaining Loft length – ${type}`
+        : level === "upper"
+          ? `Remaining WC length – ${type}`
+          : `Remaining floor length – ${type}`;
 
     cabinet.width = remaining;
     cabinet.isRemaining = true;
@@ -1360,8 +1512,8 @@ export default function PricingAndQuotationsPage() {
           const existingLevel =
             baseType(item.type) === "Loft"
               ? "loft"
-              : baseType(item.type) === "WC"
-                ? "wc"
+              : isUpperType(item.type)
+                ? "upper"
                 : "floor";
 
           return existingLevel !== level;
@@ -1466,60 +1618,38 @@ export default function PricingAndQuotationsPage() {
     (calculation) => calculation.lines
   );
 
-  const detailedCustomerLines: KBXQuotationLine[] = buildCustomerLines(
-    allDetailedLines,
-    {
-      labour: labourTotal,
-      transport: transportTotal,
-      service: serviceTotal,
-      markup,
-      discount,
-    }
-  );
-
-  const stoneWorktopTotal = detailedCustomerLines
+  const stoneTotal = allDetailedLines
     .filter((line) => line.group === "worktop")
     .reduce((total, line) => total + line.quantity * line.unitPrice, 0);
 
-  const selectedAccessoryLines = detailedCustomerLines.filter(
-    (line) => line.group === "accessory"
-  );
-
-  const selectedAccessoryTotal = selectedAccessoryLines.reduce(
-    (total, line) => total + line.quantity * line.unitPrice,
-    0
-  );
-
-  // The package absorbs all other project costs, commercial adjustments,
-  // labour, transport and services. This keeps the client total reconciled.
-  const projectPackageTotal = Math.max(
+  const customerMainProjectAmount = Math.max(
     0,
-    grandTotal - stoneWorktopTotal - selectedAccessoryTotal
+    grandTotal - stoneTotal - accessoryTotal
   );
 
+  // The client sees one consolidated main project amount, stone separately,
+  // and each selected accessory individually. Internal lines remain detailed.
   const customerLines: KBXQuotationLine[] = [
-    ...(projectPackageTotal > 0
-      ? [{
-          id: "customer-project-package",
-          description: "Materials, fabrication, hardware and project costs",
-          quantity: 1,
-          unit: "project",
-          unitPrice: projectPackageTotal,
-          group: "materials",
-        }]
+    makeLine(
+      "Main project cost — materials, hardware, fabrication and installation",
+      1,
+      "project",
+      customerMainProjectAmount,
+      "materials"
+    ),
+    ...(stoneTotal > 0
+      ? [makeLine("Stone worktop supply", 1, "project", stoneTotal, "worktop")]
       : []),
-    ...(stoneWorktopTotal > 0
-      ? [{
-          id: "customer-stone-worktop",
-          description: "Stone worktop supply",
-          quantity: 1,
-          unit: "project",
-          unitPrice: stoneWorktopTotal,
-          group: "worktop",
-        }]
-      : []),
-    ...selectedAccessoryLines,
+    ...allDetailedLines.filter((line) => line.group === "accessory"),
   ];
+
+  const customerGroupTotal = (groups: string[]) =>
+    customerLines
+      .filter((line) => groups.includes(line.group || ""))
+      .reduce(
+        (total, line) => total + line.quantity * line.unitPrice,
+        0
+      );
 
   const quotationData = (): KBXQuotationData => {
     const quotationSpaces: KBXQuotationSpace[] = calculations.map(
@@ -1554,16 +1684,14 @@ export default function PricingAndQuotationsPage() {
           .filter(Boolean)
           .join("\n\n");
 
-        const spaceCustomerLines = buildCustomerLines(
-          calculation.lines
-        );
+        const spaceCustomerLines = calculation.lines;
 
-        const spaceMainTotal = spaceCustomerLines
-          .filter((line) => line.group !== "accessory")
-          .reduce(
-            (total, line) => total + line.quantity * line.unitPrice,
-            0
-          );
+        const spaceMainTotal = calculation.mainProjectCost;
+
+        const spaceSubtotal = spaceCustomerLines.reduce(
+          (total, line) => total + line.quantity * line.unitPrice,
+          0
+        );
 
         return {
           id: calculation.space.id,
@@ -1577,16 +1705,8 @@ export default function PricingAndQuotationsPage() {
           labourTotal: 0,
           transportTotal: 0,
           serviceTotal: 0,
-          subtotal:
-            spaceCustomerLines.reduce(
-              (total, line) => total + line.quantity * line.unitPrice,
-              0
-            ),
-          grandTotal:
-            spaceCustomerLines.reduce(
-              (total, line) => total + line.quantity * line.unitPrice,
-              0
-            ),
+          subtotal: spaceSubtotal,
+          grandTotal: spaceSubtotal,
           notes: spaceNotes,
         };
       }
@@ -1605,28 +1725,176 @@ export default function PricingAndQuotationsPage() {
       projectLocation,
       preparedBy,
       lines: customerLines,
-      internalLines: detailedCustomerLines,
+      internalLines: buildCustomerLines(allDetailedLines, {
+        labour: labourTotal,
+        transport: transportTotal,
+        service: serviceTotal,
+        markup,
+        discount,
+      }),
       spaces: quotationSpaces,
-      mainProjectCost: projectPackageTotal,
-      markup,
-      discount,
-      accessoryTotal: selectedAccessoryTotal,
-      subtotal: grandTotal,
+      mainProjectCost: mainTotal,
       internalSubtotal:
         contractBase + markup + labourTotal + transportTotal + serviceTotal,
+      subtotal: grandTotal,
+      markup,
+      discount,
+      accessoryTotal,
       grandTotal,
       labourTotal,
       transportTotal,
       serviceTotal,
-      notes: [
-        notes,
-        `Other services: ${money(serviceTotal)}`,
-      ]
-        .filter(Boolean)
-        .join("\n"),
+      notes,
       commencement,
       duration,
     };
+  };
+
+  const editorSnapshot = (): QuotationEditorSnapshot => ({
+    spaces: JSON.parse(JSON.stringify(spaces)) as Space[],
+    clientName,
+    clientPhone,
+    clientEmail,
+    projectName,
+    projectLocation,
+    preparedBy,
+    quotationNumber,
+    issueDate,
+    commencement,
+    duration,
+    notes,
+    labour,
+    transport,
+    otherService,
+    markupPercent,
+    discountPercent,
+    includeStone,
+    ledLength,
+    ledStrip,
+    ledCase,
+    ledCable,
+  });
+
+  const saveQuotation = async () => {
+    if (!clientName.trim() || !projectName.trim()) {
+      setMessage("Enter the client name and project name before saving.");
+      setTab("project");
+      return;
+    }
+
+    setSavingQuotation(true);
+    setMessage("");
+    try {
+      const response = await fetch("/api/admin/quotations", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: currentQuotationId,
+          quotationNumber,
+          clientName,
+          clientPhone,
+          clientEmail,
+          projectName,
+          projectType: spaces.map((space) => space.projectType).join(", "),
+          projectLocation,
+          grandTotal,
+          payload: editorSnapshot(),
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result?.success || !result?.quotation?.id) {
+        throw new Error(result?.error || "Unable to save quotation.");
+      }
+      setCurrentQuotationId(result.quotation.id);
+      setCurrentQuotationVersion(Number(result.quotation.current_version || 1));
+      setQuotationNumber(result.quotation.quotation_number || quotationNumber);
+      setMessage(`Quotation saved. Version ${result.quotation.current_version || 1} is now recorded.`);
+      await loadSavedQuotations();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Unable to save quotation.");
+    } finally {
+      setSavingQuotation(false);
+    }
+  };
+
+  const openSavedQuotation = async (id: string) => {
+    setBusy(true);
+    setMessage("");
+    try {
+      const response = await fetch(`/api/admin/quotations?id=${encodeURIComponent(id)}`, {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      const result = await response.json();
+      if (!response.ok || !result?.success || !result?.quotation?.payload) {
+        throw new Error(result?.error || "Unable to open saved quotation.");
+      }
+      const payload = result.quotation.payload as QuotationEditorSnapshot;
+      setSpaces(payload.spaces || [defaultSpace()]);
+      setActiveSpaceId(payload.spaces?.[0]?.id || "");
+      setClientName(payload.clientName || "");
+      setClientPhone(payload.clientPhone || "");
+      setClientEmail(payload.clientEmail || "");
+      setProjectName(payload.projectName || "");
+      setProjectLocation(payload.projectLocation || "");
+      setPreparedBy(payload.preparedBy || "KBX Spatial Atelier");
+      setQuotationNumber(payload.quotationNumber || result.quotation.quotation_number || "");
+      setIssueDate(payload.issueDate || new Date().toISOString().slice(0, 10));
+      setCommencement(payload.commencement || "");
+      setDuration(payload.duration || "");
+      setNotes(payload.notes || "");
+      setLabour(Number(payload.labour || 0));
+      setTransport(Number(payload.transport || 0));
+      setOtherService(Number(payload.otherService || 0));
+      setMarkupPercent(Number(payload.markupPercent || 0));
+      setDiscountPercent(Number(payload.discountPercent || 0));
+      setIncludeStone(payload.includeStone !== false);
+      setLedLength(Number(payload.ledLength || 0));
+      setLedStrip(Boolean(payload.ledStrip));
+      setLedCase(Boolean(payload.ledCase));
+      setLedCable(Boolean(payload.ledCable));
+      setCurrentQuotationId(result.quotation.id);
+      setCurrentQuotationVersion(Number(result.quotation.current_version || 1));
+      setTab("project");
+      setMessage(`Opened ${result.quotation.quotation_number}. You are editing version ${result.quotation.current_version || 1}; saving will create a new version.`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Unable to open saved quotation.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startNewQuotation = () => {
+    const nextSpace = defaultSpace();
+    setSpaces([nextSpace]);
+    setActiveSpaceId(nextSpace.id);
+    setClientName("");
+    setClientPhone("");
+    setClientEmail("");
+    setProjectName("");
+    setProjectLocation("");
+    setPreparedBy("KBX Spatial Atelier");
+    setQuotationNumber(`KBX-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`);
+    setIssueDate(new Date().toISOString().slice(0, 10));
+    setCommencement("");
+    setDuration("");
+    setNotes("");
+    setLabour(0);
+    setTransport(0);
+    setOtherService(0);
+    setMarkupPercent(0);
+    setDiscountPercent(0);
+    setIncludeStone(true);
+    setLedLength(0);
+    setLedStrip(false);
+    setLedCase(false);
+    setLedCable(false);
+    setCurrentQuotationId(null);
+    setCurrentQuotationVersion(0);
+    setTab("project");
+    setMessage("New quotation started.");
   };
 
   const generatePdf = async (type: "customer" | "internal") => {
@@ -1670,6 +1938,7 @@ export default function PricingAndQuotationsPage() {
     ["materials", "Materials & accessories"],
     ["costing", "Internal costing"],
     ["quotation", "Quotation"],
+    ["history", "Saved quotations"],
   ] as const;
 
   const tabIndex = tabs.findIndex(([key]) => key === tab);
@@ -1684,7 +1953,7 @@ export default function PricingAndQuotationsPage() {
     if (!activeSpace) {
       return {
         floor: 0,
-        wc: 0,
+        upper: 0,
         loft: 0,
         upperAvailable: wall.length,
         remaining: wall.length,
@@ -1694,33 +1963,45 @@ export default function PricingAndQuotationsPage() {
     const assigned = activeSpace.cabinets.filter(
       (cabinet) =>
         !isIsland(cabinet.type) &&
-        cabinet.wallId === wall.id &&
-        !cabinet.isRemaining
+        cabinet.wallId === wall.id
     );
 
     const floor = assigned
-      .filter((cabinet) => isFloorType(cabinet.type))
+      .filter(
+        (cabinet) =>
+          isFloorType(cabinet.type) && !cabinet.isRemaining
+      )
       .reduce(
         (total, cabinet) => total + cabinet.width * cabinet.quantity,
         0
       );
 
     const tc = assigned
-      .filter((cabinet) => baseType(cabinet.type) === "TC")
+      .filter(
+        (cabinet) =>
+          baseType(cabinet.type) === "TC" &&
+          !cabinet.isRemaining
+      )
       .reduce(
         (total, cabinet) => total + cabinet.width * cabinet.quantity,
         0
       );
 
-    const wc = assigned
-      .filter((cabinet) => baseType(cabinet.type) === "WC")
+    const upper = assigned
+      .filter(
+        (cabinet) =>
+          baseType(cabinet.type) === "WC" && !cabinet.isRemaining
+      )
       .reduce(
         (total, cabinet) => total + cabinet.width * cabinet.quantity,
         0
       );
 
     const loft = assigned
-      .filter((cabinet) => baseType(cabinet.type) === "Loft")
+      .filter(
+        (cabinet) =>
+          baseType(cabinet.type) === "Loft" && !cabinet.isRemaining
+      )
       .reduce(
         (total, cabinet) => total + cabinet.width * cabinet.quantity,
         0
@@ -1728,7 +2009,7 @@ export default function PricingAndQuotationsPage() {
 
     return {
       floor,
-      wc,
+      upper,
       loft,
       upperAvailable: Math.max(0, wall.length - tc),
       remaining: Math.max(0, wall.length - floor),
@@ -1736,8 +2017,9 @@ export default function PricingAndQuotationsPage() {
   };
 
   /**
-   * Each wall has its own cabinet division.
-   * Remaining-length cabinets are always displayed last.
+   * Cabinet cards are rendered first.
+   * The add-cabinet controls are rendered underneath them,
+   * so they remain below the existing cabinets when scrolling.
    */
   const renderCabinetCard = (
     cabinet: Cabinet,
@@ -1831,7 +2113,12 @@ export default function PricingAndQuotationsPage() {
               ["Shelves", "shelves"],
               ["Aluminium corners", "aluminiumCorners"],
             ] as const
-          ).map(([label, key]) => (
+          ).filter(([, key]) => {
+            const type = baseType(cabinet.type);
+            if (type === "DC" && ["doors", "glassDoors", "shelves"].includes(key)) return false;
+            if (["BC", "DC"].includes(type) && key === "glassDoors") return false;
+            return true;
+          }).map(([label, key]) => (
             <label key={key}>
               <span className={labelClass}>{label}</span>
               <input
@@ -1961,6 +2248,25 @@ export default function PricingAndQuotationsPage() {
 
           <div className="flex flex-wrap gap-2">
             <button
+              onClick={startNewQuotation}
+              className="rounded-lg border bg-white px-4 py-2.5 text-sm font-semibold"
+            >
+              New quotation
+            </button>
+            <button
+              onClick={() => setTab("history")}
+              className="rounded-lg border bg-white px-4 py-2.5 text-sm font-semibold"
+            >
+              Saved quotations
+            </button>
+            <button
+              onClick={saveQuotation}
+              disabled={savingQuotation || busy}
+              className="rounded-lg bg-red-800 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
+            >
+              {savingQuotation ? "Saving…" : currentQuotationId ? `Save revision${currentQuotationVersion ? ` (v${currentQuotationVersion + 1})` : ""}` : "Save quotation"}
+            </button>
+            <button
               onClick={addSpace}
               className="rounded-lg bg-red-800 px-4 py-2.5 text-sm font-semibold text-white"
             >
@@ -2075,6 +2381,44 @@ export default function PricingAndQuotationsPage() {
             </button>
           ))}
         </nav>
+
+        {tab === "history" && (
+          <section className="rounded-xl border bg-white p-5">
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold">Saved quotations</h2>
+                <p className="mt-1 text-sm text-neutral-500">Open a previous quotation to restore its full estimator data and continue editing. Each save creates a new version.</p>
+              </div>
+              <button onClick={loadSavedQuotations} disabled={savedQuotationsLoading} className="rounded-lg border px-4 py-2 text-sm font-semibold disabled:opacity-50">
+                {savedQuotationsLoading ? "Refreshing…" : "Refresh list"}
+              </button>
+            </div>
+            {savedQuotationsLoading ? (
+              <p className="py-8 text-center text-sm text-neutral-500">Loading saved quotations…</p>
+            ) : savedQuotations.length === 0 ? (
+              <div className="rounded-lg border border-dashed p-8 text-center text-sm text-neutral-500">No saved quotations yet. Create a quotation and select Save quotation.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[680px] text-left text-sm">
+                  <thead className="bg-neutral-100 text-xs uppercase"><tr><th className="p-3">Reference</th><th className="p-3">Client</th><th className="p-3">Project</th><th className="p-3 text-right">Total</th><th className="p-3">Version</th><th className="p-3">Updated</th><th className="p-3">Action</th></tr></thead>
+                  <tbody>
+                    {savedQuotations.map((quote) => (
+                      <tr key={quote.id} className="border-b">
+                        <td className="p-3 font-semibold">{quote.quotation_number}</td>
+                        <td className="p-3">{quote.client_name}</td>
+                        <td className="p-3">{quote.project_name}</td>
+                        <td className="p-3 text-right font-semibold">{money(Number(quote.grand_total || 0))}</td>
+                        <td className="p-3">v{quote.current_version || 1}</td>
+                        <td className="p-3">{quote.updated_at ? new Date(quote.updated_at).toLocaleDateString("en-GB") : "—"}</td>
+                        <td className="p-3"><button onClick={() => openSavedQuotation(quote.id)} disabled={busy} className="rounded-lg bg-neutral-900 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">Open & edit</button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
 
         {tab === "project" && (
           <section className="grid gap-5 lg:grid-cols-2">
@@ -2262,16 +2606,12 @@ export default function PricingAndQuotationsPage() {
                       return 0;
                     });
 
-                  const wcExceeded =
-                    usage.wc > usage.upperAvailable + 0.001;
-
-                  const loftExceeded =
+                  const upperExceeded =
+                    usage.upper > usage.upperAvailable + 0.001 ||
                     usage.loft > usage.upperAvailable + 0.001;
 
                   const floorExceeded =
                     usage.floor > wall.length + 0.001;
-
-                  const upperExceeded = wcExceeded || loftExceeded;
 
                   return (
                     <div
@@ -2396,11 +2736,10 @@ export default function PricingAndQuotationsPage() {
                         </span>
 
                         <span className="block text-xs">
-                          WC level: {usage.wc.toFixed(1)}cm
+                          WC allocated: {usage.upper.toFixed(1)}cm
                         </span>
-
                         <span className="block text-xs">
-                          Loft level: {usage.loft.toFixed(1)}cm
+                          Loft allocated independently: {usage.loft.toFixed(1)}cm
                         </span>
 
                         {floorExceeded && (
@@ -2409,23 +2748,21 @@ export default function PricingAndQuotationsPage() {
                           </p>
                         )}
 
-                        {wcExceeded && (
+                        {upperExceeded && (
                           <p className="mt-2 font-semibold text-red-800">
-                            Warning: WC cabinets exceed the available WC-level width after TC.
-                          </p>
-                        )}
-
-                        {loftExceeded && (
-                          <p className="mt-2 font-semibold text-red-800">
-                            Warning: Loft cabinets exceed the available Loft-level width after TC.
+                            Warning: WC or Loft cabinets exceed their own
+                            available horizontal run after TC. Loft has a
+                            separate run and may align above WC.
                           </p>
                         )}
                       </div>
 
+                      {/* Add controls remain below the existing cabinet cards. */}
                       <div className="mt-5 border-t pt-4">
                         <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-neutral-500">
                           Add another cabinet to {wall.name}
                         </p>
+
                         <div className="flex flex-wrap gap-2">
                           {(
                             ["BC", "DC", "WC", "TC", "Loft"] as CabinetBaseType[]
@@ -2468,10 +2805,12 @@ export default function PricingAndQuotationsPage() {
                               ))}
                             </select>
                           </label>
+
                           <p className="mt-2 text-xs text-neutral-500">
-                            BC, DC and TC use the floor run. WC and Loft each
-                            have an independent upper run; TC width is deducted
-                            from both, but WC width does not reduce Loft width.
+                            BC, DC and TC use the remaining floor length.
+                            WC and Loft each use an independent horizontal
+                            run; Loft can align above WC. TC is deducted from
+                            both available runs.
                           </p>
                         </div>
                       </div>
@@ -2499,6 +2838,7 @@ export default function PricingAndQuotationsPage() {
                   <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-neutral-500">
                     Add another island cabinet
                   </p>
+
                   <div className="flex flex-wrap gap-2">
                     {(
                       [
@@ -2721,6 +3061,7 @@ export default function PricingAndQuotationsPage() {
 
               <p className="mt-2 text-xs text-neutral-500">
                 The quantity is rounded up to complete 3m lengths.
+                These project-wide lighting items are charged once.
               </p>
             </div>
           </section>
@@ -2980,14 +3321,24 @@ export default function PricingAndQuotationsPage() {
 
             <div className="ml-auto max-w-md space-y-2 border-t pt-4 text-sm">
               <p className="flex justify-between">
-                Project package <strong>{money(projectPackageTotal)}</strong>
+                Main project cost
+                <strong>{money(customerGroupTotal(["materials"]))}</strong>
               </p>
-              <p className="flex justify-between">
-                Stone worktop <strong>{money(stoneWorktopTotal)}</strong>
-              </p>
-              <p className="flex justify-between">
-                Selected accessories <strong>{money(selectedAccessoryTotal)}</strong>
-              </p>
+
+              {stoneTotal > 0 && (
+                <p className="flex justify-between">
+                  Stone worktop
+                  <strong>{money(customerGroupTotal(["worktop"]))}</strong>
+                </p>
+              )}
+
+              {customerLines.filter((line) => line.group === "accessory").map((line) => (
+                <p key={line.id} className="flex justify-between gap-4">
+                  <span>{line.description} ({line.quantity} {line.unit})</span>
+                  <strong>{money(line.quantity * line.unitPrice)}</strong>
+                </p>
+              ))}
+
               <p className="flex justify-between border-t pt-3 text-lg font-bold">
                 Grand total <strong>{money(grandTotal)}</strong>
               </p>
@@ -3060,11 +3411,13 @@ export default function PricingAndQuotationsPage() {
 
         <p className="text-xs text-neutral-500">
           Board nesting consolidates panels by selected material and
-          specified colour across all walls in the space. Saw kerf, grain
-          direction and workshop-specific cutting constraints are not
-          included. Worktop estimation assumes 840cm of 60cm-deep strips
-          per sheet. Aluminium glass profile is calculated using the
-          complete cabinet frame perimeter for each glass cabinet.
+          specified colour across all walls in the space. Drawer boxes
+          include 18mm sides, internal front and back, plus 4mm bottoms.
+          Saw kerf, grain direction and workshop-specific cutting
+          constraints are not included. Worktop estimation assumes 840cm
+          of 60cm-deep strips per sheet. Aluminium glass profile is
+          calculated using the complete cabinet frame perimeter for each
+          glass cabinet.
         </p>
       </div>
     </main>
