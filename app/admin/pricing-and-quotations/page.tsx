@@ -429,7 +429,7 @@ function calculateFabricationSpace(
     groups.set(key, group);
   }
 
-  for (const group of groups.values()) {
+  groups.forEach((group) => {
     const stock = parseBoardDimensions(group.item.dimensions);
     const nesting = countSheets(group.panels, stock.width, stock.height);
     const sheetCount = nesting.sheets + nesting.unplaceable.length;
@@ -441,7 +441,7 @@ function calculateFabricationSpace(
       lines.push(makeLine("Board cutting", sheetCount, "board(s)", 20, "processing"));
       lines.push(makeLine("Board grooving", sheetCount, "board(s)", 10, "processing"));
     }
-  }
+  });
 
   for (const extra of space.additionalMaterials || []) {
     const quantity = Math.max(0, num(extra.quantity));
@@ -737,7 +737,7 @@ function calculateSpace(
 
   // All wall divisions are kept separate in the layout.
   // Board nesting is consolidated by selected board and colour across the space.
-  for (const group of Array.from(boardGroups.values())) {
+  boardGroups.forEach((group) => {
     const dimensions = parseBoardDimensions(group.item.dimensions);
 
     const nesting = countSheets(
@@ -770,7 +770,7 @@ function calculateSpace(
         makeLine("Board grooving", sheets, "board(s)", 10, "processing")
       );
     }
-  }
+  });
 
   const edgingMetres = cabinets.reduce(
     (total, cabinet) =>
