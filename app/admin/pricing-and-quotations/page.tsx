@@ -1226,10 +1226,32 @@ export default function PricingAndQuotationsPage() {
           : result.materials || result.data || result.items || [];
 
         if (mounted) {
+          const activeRows = rows.filter(
+            (item: CatalogueItem) => item.is_active !== false
+          );
+          const premiumSinkName = "Premium Black Matte Sink with Faucet";
+          const hasPremiumSink = activeRows.some(
+            (item: CatalogueItem) =>
+              itemName(item).trim().toLowerCase() ===
+              premiumSinkName.toLowerCase()
+          );
+
+          // Keep this selectable even before it is added to the shared catalogue.
+          // Its ID is stable so saved space selections can be restored.
           setCatalogue(
-            rows.filter(
-              (item: CatalogueItem) => item.is_active !== false
-            )
+            hasPremiumSink
+              ? activeRows
+              : [
+                  ...activeRows,
+                  {
+                    id: "kbx-premium-black-matte-sink-faucet",
+                    material_name: premiumSinkName,
+                    category: "Kitchen Accessories",
+                    unit: "set",
+                    unit_price: 1800,
+                    is_active: true,
+                  },
+                ]
           );
         }
       } catch (error) {
@@ -2816,9 +2838,9 @@ export default function PricingAndQuotationsPage() {
               </p>
             </div>
             <div className="rounded-xl border bg-white p-5 lg:col-span-2">
-              <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">Additional materials – {activeSpace.name}</h2><p className="mt-1 text-xs text-neutral-500">Add materials and accessories independently of cabinet or component divisions. Each item is included as an individual costing and quotation line.</p></div><button onClick={addAdditionalMaterial} className="rounded-lg bg-red-800 px-3 py-2 text-xs font-bold text-white">+ Add material</button></div>
+              <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">Additional materials & extra boards – {activeSpace.name}</h2><p className="mt-1 text-xs text-neutral-500">Add extra full sheets outside the main cutting-list calculation, including end panels, fillers, decorative boards, wastage allowance and replacement sheets. This section is available for every project type. Select the board, enter the number of sheets and set the unit to sheet(s). These are added on top of the main cutting-list requirement and are not merged into its nesting calculation.</p></div><button onClick={addAdditionalMaterial} className="rounded-lg bg-red-800 px-3 py-2 text-xs font-bold text-white">+ Add extra board / item</button></div>
               {(activeSpace.additionalMaterials || []).length === 0 && <p className="mt-3 rounded-lg bg-neutral-50 p-3 text-sm text-neutral-500">No additional materials added.</p>}
-              <div className="mt-3 space-y-3">{(activeSpace.additionalMaterials || []).map((item, index) => <div key={item.id} className="grid gap-3 rounded-lg border p-3 sm:grid-cols-2 lg:grid-cols-5"><label className="lg:col-span-2"><span className={labelClass}>Catalogue material</span><select className={inputClass} value={item.catalogueId} onChange={(event) => { const selected = catalogue.find((entry) => entry.id === event.target.value); updateAdditionalMaterial(item.id, { catalogueId: event.target.value, description: selected ? itemName(selected) : item.description, unit: selected?.unit || item.unit, unitPrice: selected ? itemPrice(selected) : item.unitPrice }); }}><option value="">Manual item / choose catalogue</option>{catalogue.filter((entry) => entry.is_active !== false).map((entry) => <option key={entry.id} value={entry.id}>{itemName(entry)} – {money(itemPrice(entry))}</option>)}</select></label><label><span className={labelClass}>Description</span><input className={inputClass} value={item.description} onChange={(event) => updateAdditionalMaterial(item.id, { description: event.target.value })} /></label><label><span className={labelClass}>Quantity</span><input className={inputClass} type="number" min="0" step="0.01" value={item.quantity} onChange={(event) => updateAdditionalMaterial(item.id, { quantity: num(event.target.value) })} /></label><div className="flex items-end gap-2"><label className="min-w-0 flex-1"><span className={labelClass}>Unit price (GH₵)</span><input className={inputClass} type="number" min="0" value={item.unitPrice} onChange={(event) => updateAdditionalMaterial(item.id, { unitPrice: num(event.target.value) })} /></label><button onClick={() => updateSpace(activeSpace.id, (space) => ({ ...space, additionalMaterials: (space.additionalMaterials || []).filter((entry) => entry.id !== item.id) }))} className="mb-1 text-xs font-semibold text-red-700">Remove</button></div><p className="text-xs text-neutral-500 sm:col-span-2 lg:col-span-5">Line total: <strong>{money(item.quantity * item.unitPrice)}</strong></p></div>)}</div>
+              <div className="mt-3 space-y-3">{(activeSpace.additionalMaterials || []).map((item, index) => <div key={item.id} className="grid gap-3 rounded-lg border p-3 sm:grid-cols-2 lg:grid-cols-5"><label className="lg:col-span-2"><span className={labelClass}>Catalogue board / material / item</span><select className={inputClass} value={item.catalogueId} onChange={(event) => { const selected = catalogue.find((entry) => entry.id === event.target.value); updateAdditionalMaterial(item.id, { catalogueId: event.target.value, description: selected ? itemName(selected) : item.description, unit: selected && boardItems.some((board) => board.id === selected.id) ? "sheet(s)" : (selected?.unit || item.unit), unitPrice: selected ? itemPrice(selected) : item.unitPrice }); }}><option value="">Manual item / choose catalogue</option>{catalogue.filter((entry) => entry.is_active !== false).map((entry) => <option key={entry.id} value={entry.id}>{itemName(entry)} – {money(itemPrice(entry))}</option>)}</select></label><label><span className={labelClass}>Description</span><input className={inputClass} value={item.description} onChange={(event) => updateAdditionalMaterial(item.id, { description: event.target.value })} /></label><label><span className={labelClass}>Quantity</span><input className={inputClass} type="number" min="0" step="0.01" value={item.quantity} onChange={(event) => updateAdditionalMaterial(item.id, { quantity: num(event.target.value) })} /></label><label><span className={labelClass}>Unit</span><select className={inputClass} value={item.unit} onChange={(event) => updateAdditionalMaterial(item.id, { unit: event.target.value })}><option value="sheet(s)">Sheet(s)</option><option value="board(s)">Board(s)</option><option value="piece(s)">Piece(s)</option><option value="set(s)">Set(s)</option><option value="length(s)">Length(s)</option><option value="item(s)">Item(s)</option></select></label><div className="flex items-end gap-2"><label className="min-w-0 flex-1"><span className={labelClass}>Unit price (GH₵)</span><input className={inputClass} type="number" min="0" value={item.unitPrice} onChange={(event) => updateAdditionalMaterial(item.id, { unitPrice: num(event.target.value) })} /></label><button onClick={() => updateSpace(activeSpace.id, (space) => ({ ...space, additionalMaterials: (space.additionalMaterials || []).filter((entry) => entry.id !== item.id) }))} className="mb-1 text-xs font-semibold text-red-700">Remove</button></div><p className="text-xs text-neutral-500 sm:col-span-2 lg:col-span-5">Line total: <strong>{money(item.quantity * item.unitPrice)}</strong></p></div>)}</div>
             </div>
           </section>
         )}
