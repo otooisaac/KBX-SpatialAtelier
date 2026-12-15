@@ -65,6 +65,25 @@ type Cabinet = {
   isRemaining?: boolean;
 };
 
+type FabricationPanel = {
+  id: string;
+  component: string;
+  materialId: string;
+  width: number;
+  height: number;
+  quantity: number;
+  colour: string;
+};
+
+type AdditionalMaterial = {
+  id: string;
+  catalogueId: string;
+  description: string;
+  quantity: number;
+  unit: string;
+  unitPrice: number;
+};
+
 type Space = {
   id: string;
   name: string;
@@ -77,6 +96,8 @@ type Space = {
   carcassMaterialId: string;
   doorMaterialId: string;
   backMaterialId: string;
+  fabricationPanels: FabricationPanel[];
+  additionalMaterials: AdditionalMaterial[];
 };
 
 type CostLine = KBXQuotationLine & { group: string };
@@ -194,6 +215,8 @@ const defaultSpace = (name = "Kitchen"): Space => {
     carcassMaterialId: "",
     doorMaterialId: "",
     backMaterialId: "",
+    fabricationPanels: [],
+    additionalMaterials: [],
   };
 
   space.cabinets = [defaultCabinet("BC", space, wall.id)];
@@ -381,6 +404,60 @@ function countSheets(
   return { sheets: sheets.length, unplaceable };
 }
 
+function calculateFabricationSpace(
+  space: Space,
+  catalogue: CatalogueItem[]
+): SpaceCalculation {
+  const lines: CostLine[] = [];
+  const warnings: string[] = [];
+  const groups = new Map<string, { item: CatalogueItem; panels: Array<{ w: number; h: number }>; label: string }>();
+
+  for (const panel of space.fabricationPanels || []) {
+    const width = Math.max(0, num(panel.width));
+    const height = Math.max(0, num(panel.height));
+    const quantity = Math.max(0, Math.floor(num(panel.quantity)));
+    if (!panel.component.trim() || !width || !height || !quantity) continue;
+    const material = catalogue.find((item) => item.id === panel.materialId);
+    if (!material) {
+      warnings.push(`${panel.component}: select a catalogue material before this panel can be costed.`);
+      continue;
+    }
+    const colour = panel.colour.trim() || material.colour?.trim() || "Unspecified colour";
+    const key = `${material.id}::${colour.toLowerCase()}`;
+    const group = groups.get(key) || { item: material, panels: [], label: `${panel.component} – ${colour}` };
+    for (let i = 0; i < quantity; i++) group.panels.push({ w: width, h: height });
+    groups.set(key, group);
+  }
+
+  for (const group of groups.values()) {
+    const stock = parseBoardDimensions(group.item.dimensions);
+    const nesting = countSheets(group.panels, stock.width, stock.height);
+    const sheetCount = nesting.sheets + nesting.unplaceable.length;
+    if (nesting.unplaceable.length) {
+      warnings.push(`${group.label}: ${nesting.unplaceable.length} panel(s) exceed the selected sheet size. Check the panel dimensions and stock format.`);
+    }
+    if (sheetCount > 0) {
+      lines.push(makeLine(`${group.label} – ${itemName(group.item)}`, sheetCount, "sheet(s)", itemPrice(group.item), "materials", `${stock.width} × ${stock.height}cm stock; nesting estimate includes 1cm edge trim and 4mm kerf`));
+      lines.push(makeLine("Board cutting", sheetCount, "board(s)", 20, "processing"));
+      lines.push(makeLine("Board grooving", sheetCount, "board(s)", 10, "processing"));
+    }
+  }
+
+  for (const extra of space.additionalMaterials || []) {
+    const quantity = Math.max(0, num(extra.quantity));
+    const catalogueItem = catalogue.find((item) => item.id === extra.catalogueId);
+    const unitPrice = catalogueItem ? itemPrice(catalogueItem) : Math.max(0, num(extra.unitPrice));
+    const description = extra.description.trim() || (catalogueItem ? itemName(catalogueItem) : "Additional material");
+    if (quantity > 0) {
+      if (!catalogueItem && unitPrice <= 0) warnings.push(`${description}: add a catalogue item or enter a unit price.`);
+      lines.push(makeLine(description, quantity, extra.unit || catalogueItem?.unit || "item(s)", unitPrice, "materials"));
+    }
+  }
+
+  const mainProjectCost = lines.reduce((sum, line) => sum + line.quantity * line.unitPrice, 0);
+  return { space, lines, mainProjectCost, accessoryTotal: 0, layoutWarnings: warnings };
+}
+
 function calculateSpace(
   space: Space,
   catalogue: CatalogueItem[],
@@ -393,6 +470,7 @@ function calculateSpace(
     includeScrews: boolean;
   }
 ): SpaceCalculation {
+  if (space.projectType !== "Kitchen") return calculateFabricationSpace(space, catalogue);
   const lines: CostLine[] = [];
 
   const cabinets = space.cabinets
@@ -969,6 +1047,19 @@ function calculateSpace(
     }
   });
 
+  if (space.projectType === "Kitchen") {
+    for (const extra of space.additionalMaterials || []) {
+      const quantity = Math.max(0, num(extra.quantity));
+      const catalogueItem = catalogue.find((item) => item.id === extra.catalogueId);
+      const unitPrice = catalogueItem ? itemPrice(catalogueItem) : Math.max(0, num(extra.unitPrice));
+      const description = extra.description.trim() || (catalogueItem ? itemName(catalogueItem) : "Additional material");
+      if (quantity > 0) {
+        if (!catalogueItem && unitPrice <= 0) layoutWarnings.push(`${description}: add a catalogue item or enter a unit price.`);
+        lines.push(makeLine(description, quantity, extra.unit || catalogueItem?.unit || "item(s)", unitPrice, "materials"));
+      }
+    }
+  }
+
   const mainProjectCost = lines
     .filter((line) => line.group !== "accessory")
     .reduce(
@@ -1244,8 +1335,42 @@ export default function PricingAndQuotationsPage() {
     }));
   };
 
+  const addFabricationPanel = () => {
+    if (!activeSpace) return;
+    const suggested = activeSpace.projectType === "Wardrobe" ? "Wardrobe panel" : activeSpace.projectType === "TV Unit" ? "TV unit panel" : activeSpace.projectType === "Bed" ? "Bed component panel" : "Interior joinery panel";
+    updateSpace(activeSpace.id, (space) => ({
+      ...space,
+      fabricationPanels: [...(space.fabricationPanels || []), { id: uid(), component: suggested, materialId: space.carcassMaterialId || "", width: 60, height: 60, quantity: 1, colour: "" }],
+    }));
+  };
+
+  const updateFabricationPanel = (panelId: string, updates: Partial<FabricationPanel>) => {
+    if (!activeSpace) return;
+    updateSpace(activeSpace.id, (space) => ({
+      ...space,
+      fabricationPanels: (space.fabricationPanels || []).map((panel) => panel.id === panelId ? { ...panel, ...updates } : panel),
+    }));
+  };
+
+  const addAdditionalMaterial = () => {
+    if (!activeSpace) return;
+    updateSpace(activeSpace.id, (space) => ({
+      ...space,
+      additionalMaterials: [...(space.additionalMaterials || []), { id: uid(), catalogueId: "", description: "", quantity: 1, unit: "item(s)", unitPrice: 0 }],
+    }));
+  };
+
+  const updateAdditionalMaterial = (materialId: string, updates: Partial<AdditionalMaterial>) => {
+    if (!activeSpace) return;
+    updateSpace(activeSpace.id, (space) => ({
+      ...space,
+      additionalMaterials: (space.additionalMaterials || []).map((item) => item.id === materialId ? { ...item, ...updates } : item),
+    }));
+  };
+
   const addSpace = () => {
     const space = defaultSpace(`Space ${spaces.length + 1}`);
+    space.projectType = activeSpace?.projectType || spaces[0]?.projectType || "Kitchen";
 
     setSpaces((current) => [...current, space]);
     setActiveSpaceId(space.id);
@@ -1457,34 +1582,7 @@ export default function PricingAndQuotationsPage() {
 
   // The package absorbs all other project costs, commercial adjustments,
   // labour, transport and services. This keeps the client total reconciled.
-  const projectPackageTotal = Math.max(
-    0,
-    grandTotal - stoneWorktopTotal - selectedAccessoryTotal
-  );
-
-  const customerLines: KBXQuotationLine[] = [
-    ...(projectPackageTotal > 0
-      ? [{
-          id: "customer-project-package",
-          description: "Materials, fabrication, hardware and project costs",
-          quantity: 1,
-          unit: "project",
-          unitPrice: projectPackageTotal,
-          group: "materials",
-        }]
-      : []),
-    ...(stoneWorktopTotal > 0
-      ? [{
-          id: "customer-stone-worktop",
-          description: "Stone worktop supply",
-          quantity: 1,
-          unit: "project",
-          unitPrice: stoneWorktopTotal,
-          group: "worktop",
-        }]
-      : []),
-    ...selectedAccessoryLines,
-  ];
+  const customerLines: KBXQuotationLine[] = detailedCustomerLines;
 
   const quotationData = (): KBXQuotationData => {
     const quotationSpaces: KBXQuotationSpace[] = calculations.map(
@@ -1496,7 +1594,7 @@ export default function PricingAndQuotationsPage() {
           )
           .join("; ");
 
-        const cabinetDescription = calculation.space.cabinets
+        const cabinetDescription = calculation.space.projectType === "Kitchen" ? calculation.space.cabinets
           .map((cabinet) => {
             const wall = calculation.space.walls.find(
               (item) => item.id === cabinet.wallId
@@ -1509,12 +1607,14 @@ export default function PricingAndQuotationsPage() {
 
             return `${cabinet.name} (${cabinet.type}) – ${width.toFixed(1)}W × ${cabinet.height}H × ${cabinet.depth}D cm, Qty ${cabinet.quantity}${isIsland(cabinet.type) ? " – Island" : ` – ${wall?.name || "Wall"}`}`;
           })
-          .join("\n");
+          .join("\n") : "";
 
+        const panelDescription = (calculation.space.fabricationPanels || []).map((panel) => `${panel.component}: ${panel.width}W × ${panel.height}H cm, Qty ${panel.quantity}`).join("\n");
         const spaceNotes = [
           calculation.space.notes,
-          `Wall specifications: ${wallDescription}`,
-          `Cabinet specifications:\n${cabinetDescription}`,
+          calculation.space.projectType === "Kitchen" ? `Wall specifications: ${wallDescription}` : "",
+          cabinetDescription ? `Cabinet specifications:\n${cabinetDescription}` : "",
+          panelDescription ? `Component panel schedule:\n${panelDescription}` : "",
         ]
           .filter(Boolean)
           .join("\n\n");
@@ -1572,7 +1672,7 @@ export default function PricingAndQuotationsPage() {
       lines: customerLines,
       internalLines: detailedCustomerLines,
       spaces: quotationSpaces,
-      mainProjectCost: projectPackageTotal,
+      mainProjectCost: contractBase,
       markup,
       discount,
       accessoryTotal: selectedAccessoryTotal,
@@ -1631,7 +1731,7 @@ export default function PricingAndQuotationsPage() {
 
   const tabs = [
     ["project", "Project details"],
-    ["layout", "Space & cabinets"],
+    ["layout", "Space & components"],
     ["materials", "Materials & accessories"],
     ["costing", "Internal costing"],
     ["quotation", "Quotation"],
@@ -2190,6 +2290,7 @@ export default function PricingAndQuotationsPage() {
 
         {tab === "layout" && activeSpace && (
           <section className="space-y-5">
+            {activeSpace.projectType === "Kitchen" ? (<>
             <div className="rounded-xl border bg-white p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -2533,6 +2634,32 @@ export default function PricingAndQuotationsPage() {
                 />
               </label>
             </div>
+            </>) : (
+              <div className="space-y-5">
+                <div className="rounded-xl border bg-white p-5">
+                  <h2 className="text-lg font-bold">{activeSpace.name} – {activeSpace.projectType} component and panel schedule</h2>
+                  <p className="mt-2 text-sm text-neutral-600">Enter the actual cut dimensions for each component in centimetres. The estimator groups panels by selected board and finish, then estimates stock sheets using the existing nesting routine. It does not assume undocumented construction dimensions.</p>
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    <button onClick={addFabricationPanel} className="rounded-lg bg-red-800 px-4 py-2 text-sm font-semibold text-white">+ Add component / panel row</button>
+                  </div>
+                </div>
+                {(activeSpace.fabricationPanels || []).length === 0 && <div className="rounded-xl border border-dashed bg-white p-5 text-sm text-neutral-500">No component panels added yet. Add each required side, top, bottom, shelf, door, drawer front, back, rail, headboard or decorative panel with its actual cut size.</div>}
+                {(activeSpace.fabricationPanels || []).map((panel, index) => (
+                  <div key={panel.id} className="rounded-xl border bg-white p-4">
+                    <div className="mb-3 flex items-center justify-between gap-3"><strong className="text-sm">Component {index + 1}</strong><button onClick={() => updateSpace(activeSpace.id, (space) => ({ ...space, fabricationPanels: (space.fabricationPanels || []).filter((item) => item.id !== panel.id) }))} className="text-xs font-semibold text-red-700">Remove</button></div>
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      <label><span className={labelClass}>Component name</span><input className={inputClass} value={panel.component} onChange={(event) => updateFabricationPanel(panel.id, { component: event.target.value })} placeholder="e.g. Wardrobe left side" /></label>
+                      <label><span className={labelClass}>Board / material</span><select className={inputClass} value={panel.materialId} onChange={(event) => updateFabricationPanel(panel.id, { materialId: event.target.value })}><option value="">Select catalogue material</option>{catalogue.filter((item) => item.is_active !== false && /18|4mm/i.test(`${itemName(item)} ${item.thickness || ""}`)).map((item) => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>
+                      <label><span className={labelClass}>Finish / colour</span><input className={inputClass} value={panel.colour} onChange={(event) => updateFabricationPanel(panel.id, { colour: event.target.value })} placeholder="e.g. matte white" /></label>
+                      <label><span className={labelClass}>Cut width (cm)</span><input className={inputClass} type="number" min="0" step="0.1" value={panel.width} onChange={(event) => updateFabricationPanel(panel.id, { width: num(event.target.value) })} /></label>
+                      <label><span className={labelClass}>Cut height / length (cm)</span><input className={inputClass} type="number" min="0" step="0.1" value={panel.height} onChange={(event) => updateFabricationPanel(panel.id, { height: num(event.target.value) })} /></label>
+                      <label><span className={labelClass}>Number of identical panels</span><input className={inputClass} type="number" min="0" step="1" value={panel.quantity} onChange={(event) => updateFabricationPanel(panel.id, { quantity: num(event.target.value) })} /></label>
+                    </div>
+                  </div>
+                ))}
+                <div className="rounded-xl border bg-white p-5"><h3 className="font-bold">Component schedule guidance</h3><p className="mt-2 text-sm text-neutral-600">Wardrobe: enter carcass sides, top/bottom, dividers, shelves, doors, drawer parts, backs, fillers and end panels. TV Unit: enter base/wall cabinet panels, shelves, T-shelves, drawer parts and backdrop panels. Bed: enter side rails, headboard, footboard, support/slat panels and storage components. Full Interior: create a separate named space for each room, then enter that room’s joinery and panel schedule.</p></div>
+              </div>
+            )}
           </section>
         )}
 
@@ -2687,6 +2814,11 @@ export default function PricingAndQuotationsPage() {
               <p className="mt-2 text-xs text-neutral-500">
                 The quantity is rounded up to complete 3m lengths.
               </p>
+            </div>
+            <div className="rounded-xl border bg-white p-5 lg:col-span-2">
+              <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">Additional materials – {activeSpace.name}</h2><p className="mt-1 text-xs text-neutral-500">Add materials and accessories independently of cabinet or component divisions. Each item is included as an individual costing and quotation line.</p></div><button onClick={addAdditionalMaterial} className="rounded-lg bg-red-800 px-3 py-2 text-xs font-bold text-white">+ Add material</button></div>
+              {(activeSpace.additionalMaterials || []).length === 0 && <p className="mt-3 rounded-lg bg-neutral-50 p-3 text-sm text-neutral-500">No additional materials added.</p>}
+              <div className="mt-3 space-y-3">{(activeSpace.additionalMaterials || []).map((item, index) => <div key={item.id} className="grid gap-3 rounded-lg border p-3 sm:grid-cols-2 lg:grid-cols-5"><label className="lg:col-span-2"><span className={labelClass}>Catalogue material</span><select className={inputClass} value={item.catalogueId} onChange={(event) => { const selected = catalogue.find((entry) => entry.id === event.target.value); updateAdditionalMaterial(item.id, { catalogueId: event.target.value, description: selected ? itemName(selected) : item.description, unit: selected?.unit || item.unit, unitPrice: selected ? itemPrice(selected) : item.unitPrice }); }}><option value="">Manual item / choose catalogue</option>{catalogue.filter((entry) => entry.is_active !== false).map((entry) => <option key={entry.id} value={entry.id}>{itemName(entry)} – {money(itemPrice(entry))}</option>)}</select></label><label><span className={labelClass}>Description</span><input className={inputClass} value={item.description} onChange={(event) => updateAdditionalMaterial(item.id, { description: event.target.value })} /></label><label><span className={labelClass}>Quantity</span><input className={inputClass} type="number" min="0" step="0.01" value={item.quantity} onChange={(event) => updateAdditionalMaterial(item.id, { quantity: num(event.target.value) })} /></label><div className="flex items-end gap-2"><label className="min-w-0 flex-1"><span className={labelClass}>Unit price (GH₵)</span><input className={inputClass} type="number" min="0" value={item.unitPrice} onChange={(event) => updateAdditionalMaterial(item.id, { unitPrice: num(event.target.value) })} /></label><button onClick={() => updateSpace(activeSpace.id, (space) => ({ ...space, additionalMaterials: (space.additionalMaterials || []).filter((entry) => entry.id !== item.id) }))} className="mb-1 text-xs font-semibold text-red-700">Remove</button></div><p className="text-xs text-neutral-500 sm:col-span-2 lg:col-span-5">Line total: <strong>{money(item.quantity * item.unitPrice)}</strong></p></div>)}</div>
             </div>
           </section>
         )}
@@ -2945,13 +3077,16 @@ export default function PricingAndQuotationsPage() {
 
             <div className="ml-auto max-w-md space-y-2 border-t pt-4 text-sm">
               <p className="flex justify-between">
-                Project package <strong>{money(projectPackageTotal)}</strong>
+                Materials, hardware, processing and accessories <strong>{money(contractBase)}</strong>
               </p>
               <p className="flex justify-between">
-                Stone worktop <strong>{money(stoneWorktopTotal)}</strong>
+                Markup <strong>{money(markup)}</strong>
               </p>
               <p className="flex justify-between">
-                Selected accessories <strong>{money(selectedAccessoryTotal)}</strong>
+                Discount <strong>- {money(discount)}</strong>
+              </p>
+              <p className="flex justify-between">
+                Labour, transport and other services <strong>{money(labourTotal + transportTotal + serviceTotal)}</strong>
               </p>
               <p className="flex justify-between border-t pt-3 text-lg font-bold">
                 Grand total <strong>{money(grandTotal)}</strong>
@@ -3025,7 +3160,7 @@ export default function PricingAndQuotationsPage() {
 
         <p className="text-xs text-neutral-500">
           Board nesting consolidates panels by selected material and
-          specified colour across all walls in the space. The estimate
+          specified colour within each space. The estimate
           reserves 1cm edge trim and 4mm saw kerf, but does not yet enforce
           grain direction or workshop-specific cutting constraints. Review
           any oversized-panel warnings before procurement. Worktop estimation assumes 840cm of 60cm-deep strips
