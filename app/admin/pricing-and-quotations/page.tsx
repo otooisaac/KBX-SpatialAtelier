@@ -458,7 +458,7 @@ function generatedProjectPanels(space: Space, catalogue: CatalogueItem[]): Fabri
     }
   };
   if (space.projectType === "Wardrobe") {
-    for (const [index, box] of (space.wardrobeBoxes || []).entries()) {
+   (space.wardrobeBoxes || []).forEach((box, index) => {
       const tag = `Wardrobe box ${index + 1}`;
       const t = 1.8;
       const internalW = Math.max(0, box.width - 2*t);
@@ -481,7 +481,7 @@ function generatedProjectPanels(space: Space, catalogue: CatalogueItem[]): Fabri
         add(`${tag} separate loft top and bottom`, box.materialId || space.carcassMaterialId, internalW, carcassDepth, 2);
         add(`${tag} separate loft back`, box.backMaterialId || space.backMaterialId, box.width, 50, 1);
       }
-    }
+    });
   }
   if (space.projectType === "TV Unit") {
     for (const [index, c] of (space.tvComponents || []).entries()) {
