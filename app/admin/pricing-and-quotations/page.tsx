@@ -10,7 +10,7 @@ import {
   type KBXQuotationSpace,
 } from "@/app/lib/kbx-quotation-pdf";
 
-type ProjectType = "Kitchen" | "Wardrobe" | "TV Unit" | "Bed" | "Full Interior";
+type ProjectType = "Kitchen" | "Wardrobe" | "TV Unit" | "Bed" | "Door" | "Full Interior";
 type CabinetBaseType = "BC" | "DC" | "WC" | "TC" | "Loft";
 type CabinetType =
   | CabinetBaseType
@@ -84,6 +84,12 @@ type AdditionalMaterial = {
   unitPrice: number;
 };
 
+type DoorSpec = {
+  width: number; height: number; quantity: number; hingesPerDoor: number;
+  architraveWidth: number; architraveThickness: number; architraveUnitPrice: number;
+  slidingDoor: boolean; slidingSets: number;
+};
+
 type Space = {
   id: string;
   name: string;
@@ -98,6 +104,7 @@ type Space = {
   backMaterialId: string;
   fabricationPanels: FabricationPanel[];
   additionalMaterials: AdditionalMaterial[];
+  door: DoorSpec;
 };
 
 type CostLine = KBXQuotationLine & { group: string };
@@ -217,6 +224,9 @@ const defaultSpace = (name = "Kitchen"): Space => {
     backMaterialId: "",
     fabricationPanels: [],
     additionalMaterials: [],
+    door: { width: 90, height: 210, quantity: 1, hingesPerDoor: 2,
+      architraveWidth: 7, architraveThickness: 1.8, architraveUnitPrice: 0,
+      slidingDoor: false, slidingSets: 0 },
   };
 
   space.cabinets = [defaultCabinet("BC", space, wall.id)];
@@ -412,6 +422,18 @@ function calculateFabricationSpace(
   const warnings: string[] = [];
   const groups = new Map<string, { item: CatalogueItem; panels: Array<{ w: number; h: number }>; label: string }>();
 
+  if (space.projectType === "Door") {
+    const door = space.door;
+    const leafMaterial = findByIdOrName(catalogue, space.doorMaterialId || space.carcassMaterialId, ["18mm"]);
+    if (!leafMaterial) warnings.push("Door leaf: select an 18mm board in Default materials before calculating the door.");
+    else {
+      const key = `${leafMaterial.id}::${(leafMaterial.colour || "").toLowerCase()}`;
+      const group = groups.get(key) || { item: leafMaterial, panels: [], label: `Door leaf – ${leafMaterial.colour?.trim() || "Unspecified colour"}` };
+      for (let i = 0; i < Math.max(0, Math.floor(num(door?.quantity, 1))) * 2; i++) group.panels.push({ w: num(door?.width, 90), h: num(door?.height, 210) });
+      groups.set(key, group);
+    }
+  }
+
   for (const panel of space.fabricationPanels || []) {
     const width = Math.max(0, num(panel.width));
     const height = Math.max(0, num(panel.height));
@@ -442,6 +464,18 @@ function calculateFabricationSpace(
       lines.push(makeLine("Board grooving", sheetCount, "board(s)", 10, "processing"));
     }
   });
+
+  if (space.projectType === "Door") {
+    const door = space.door;
+    const count = Math.max(0, Math.floor(num(door?.quantity, 1)));
+    const hinges = Math.max(0, Math.floor(num(door?.hingesPerDoor, 2))) * count;
+    if (hinges > 0) lines.push(makeLine("Door hinges (2 physical hinges per pack)", Math.ceil(hinges / 2), "pack(s)", 50, "hardware"));
+    if (door?.slidingDoor && num(door.slidingSets) > 0) lines.push(makeLine("Sliding door mechanism set", num(door.slidingSets), "set(s)", 1500, "hardware"));
+    const architraveRun = ((2 * num(door?.height, 210) + num(door?.width, 90)) * count) / 100;
+    if (architraveRun > 0 && num(door?.architraveUnitPrice) > 0) {
+      lines.push(makeLine(`Door architrave (${num(door?.architraveThickness, 1.8)}mm thick × ${num(door?.architraveWidth, 7)}cm face)`, architraveRun, "metre(s)", num(door?.architraveUnitPrice), "materials"));
+    } else if (architraveRun > 0) warnings.push("Door architrave: enter its price per metre or add it as an additional material.");
+  }
 
   for (const extra of space.additionalMaterials || []) {
     const quantity = Math.max(0, num(extra.quantity));
@@ -1388,7 +1422,7 @@ export default function PricingAndQuotationsPage() {
 
   const addFabricationPanel = () => {
     if (!activeSpace) return;
-    const suggested = activeSpace.projectType === "Wardrobe" ? "Wardrobe panel" : activeSpace.projectType === "TV Unit" ? "TV unit panel" : activeSpace.projectType === "Bed" ? "Bed component panel" : "Interior joinery panel";
+    const suggested = activeSpace.projectType === "Wardrobe" ? "Wardrobe panel" : activeSpace.projectType === "TV Unit" ? "TV unit panel" : activeSpace.projectType === "Bed" ? "Bed component panel" : activeSpace.projectType === "Door" ? "Door component panel" : "Interior joinery panel";
     updateSpace(activeSpace.id, (space) => ({
       ...space,
       fabricationPanels: [...(space.fabricationPanels || []), { id: uid(), component: suggested, materialId: space.carcassMaterialId || "", width: 60, height: 60, quantity: 1, colour: "" }],
@@ -1664,6 +1698,7 @@ export default function PricingAndQuotationsPage() {
         const spaceNotes = [
           calculation.space.notes,
           calculation.space.projectType === "Kitchen" ? `Wall specifications: ${wallDescription}` : "",
+          calculation.space.projectType === "Door" ? `Door specifications: ${calculation.space.door?.quantity || 1} door(s), ${calculation.space.door?.width || 90}W × ${calculation.space.door?.height || 210}H cm; two bonded 18mm boards per leaf; ${calculation.space.door?.hingesPerDoor ?? 2} hinges per door; architrave ${calculation.space.door?.architraveThickness ?? 1.8}mm thick × ${calculation.space.door?.architraveWidth ?? 7}cm face${calculation.space.door?.slidingDoor ? `; ${calculation.space.door?.slidingSets || 0} sliding mechanism set(s)` : ""}` : "",
           cabinetDescription ? `Cabinet specifications:\n${cabinetDescription}` : "",
           panelDescription ? `Component panel schedule:\n${panelDescription}` : "",
         ]
@@ -2326,6 +2361,7 @@ export default function PricingAndQuotationsPage() {
                           "Wardrobe",
                           "TV Unit",
                           "Bed",
+                          "Door",
                           "Full Interior",
                         ] as ProjectType[]
                       ).map((type) => (
@@ -2685,7 +2721,27 @@ export default function PricingAndQuotationsPage() {
                 />
               </label>
             </div>
-            </>) : (
+            </>) : activeSpace.projectType === "Door" ? (
+              <div className="space-y-5">
+                <div className="rounded-xl border bg-white p-5">
+                  <h2 className="text-lg font-bold">{activeSpace.name} – door specification</h2>
+                  <p className="mt-2 text-sm text-neutral-600">Each door leaf is calculated as two full 18mm boards bonded together. Hinges default to two per door and can be adjusted. Architrave dimensions and price are editable.</p>
+                  <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    <label><span className={labelClass}>Door leaf width (cm)</span><input className={inputClass} type="number" min="1" value={activeSpace.door?.width ?? 90} onChange={(e) => updateSpace(activeSpace.id, (space) => ({ ...space, door: { ...space.door, width: num(e.target.value) } }))} /></label>
+                    <label><span className={labelClass}>Door leaf height (cm)</span><input className={inputClass} type="number" min="1" value={activeSpace.door?.height ?? 210} onChange={(e) => updateSpace(activeSpace.id, (space) => ({ ...space, door: { ...space.door, height: num(e.target.value) } }))} /></label>
+                    <label><span className={labelClass}>Number of doors</span><input className={inputClass} type="number" min="1" step="1" value={activeSpace.door?.quantity ?? 1} onChange={(e) => updateSpace(activeSpace.id, (space) => ({ ...space, door: { ...space.door, quantity: Math.max(1, Math.floor(num(e.target.value))) } }))} /></label>
+                    <label><span className={labelClass}>Hinges per door</span><input className={inputClass} type="number" min="0" step="1" value={activeSpace.door?.hingesPerDoor ?? 2} onChange={(e) => updateSpace(activeSpace.id, (space) => ({ ...space, door: { ...space.door, hingesPerDoor: Math.max(0, Math.floor(num(e.target.value))) } }))} /></label>
+                    <label><span className={labelClass}>Architrave face width (cm)</span><input className={inputClass} type="number" min="0" step="0.1" value={activeSpace.door?.architraveWidth ?? 7} onChange={(e) => updateSpace(activeSpace.id, (space) => ({ ...space, door: { ...space.door, architraveWidth: num(e.target.value) } }))} /></label>
+                    <label><span className={labelClass}>Architrave thickness (mm)</span><input className={inputClass} type="number" min="0" step="0.1" value={activeSpace.door?.architraveThickness ?? 1.8} onChange={(e) => updateSpace(activeSpace.id, (space) => ({ ...space, door: { ...space.door, architraveThickness: num(e.target.value) } }))} /></label>
+                    <label><span className={labelClass}>Architrave price per metre (GH₵)</span><input className={inputClass} type="number" min="0" step="0.01" value={activeSpace.door?.architraveUnitPrice ?? 0} onChange={(e) => updateSpace(activeSpace.id, (space) => ({ ...space, door: { ...space.door, architraveUnitPrice: num(e.target.value) } }))} /></label>
+                    <label className="flex items-center gap-2 pt-6"><input type="checkbox" checked={!!activeSpace.door?.slidingDoor} onChange={(e) => updateSpace(activeSpace.id, (space) => ({ ...space, door: { ...space.door, slidingDoor: e.target.checked, slidingSets: e.target.checked ? Math.max(1, space.door?.slidingSets || 1) : 0 } }))} /><span className="text-sm font-medium">Sliding door mechanism</span></label>
+                    {activeSpace.door?.slidingDoor && <label><span className={labelClass}>Sliding mechanism sets</span><input className={inputClass} type="number" min="1" step="1" value={activeSpace.door?.slidingSets ?? 1} onChange={(e) => updateSpace(activeSpace.id, (space) => ({ ...space, door: { ...space.door, slidingSets: Math.max(1, Math.floor(num(e.target.value))) } }))} /></label>}
+                  </div>
+                  <div className="mt-4 rounded-lg bg-neutral-50 p-3 text-sm text-neutral-700">Automatic leaf schedule: {Math.max(0, Math.floor(activeSpace.door?.quantity || 0)) * 2} panels at {activeSpace.door?.width ?? 90}W × {activeSpace.door?.height ?? 210}H cm, using 18mm boards bonded in pairs.</div>
+                </div>
+                <div className="rounded-xl border bg-white p-5"><h3 className="font-bold">Door production notes</h3><p className="mt-2 text-sm text-neutral-600">Select the 18mm door board under Default materials. Hinges are GH₵50 per pack of two physical hinges. Sliding mechanisms are GH₵1,500 per set. Locks, handles and other hardware can be added under Additional materials.</p></div>
+              </div>
+            ) : (
               <div className="space-y-5">
                 <div className="rounded-xl border bg-white p-5">
                   <h2 className="text-lg font-bold">{activeSpace.name} – {activeSpace.projectType} component and panel schedule</h2>
