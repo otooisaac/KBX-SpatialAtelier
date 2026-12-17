@@ -458,7 +458,7 @@ function generatedProjectPanels(space: Space, catalogue: CatalogueItem[]): Fabri
     }
   };
   if (space.projectType === "Wardrobe") {
-   (space.wardrobeBoxes || []).forEach((box, index) => {
+    (space.wardrobeBoxes || []).forEach((box, index) => {
       const tag = `Wardrobe box ${index + 1}`;
       const t = 1.8;
       const internalW = Math.max(0, box.width - 2*t);
@@ -484,18 +484,18 @@ function generatedProjectPanels(space: Space, catalogue: CatalogueItem[]): Fabri
     });
   }
   if (space.projectType === "TV Unit") {
-    for (const [index, c] of (space.tvComponents || []).entries()) {
+    (space.tvComponents || []).forEach((c, index) => {
       const tag = `${c.name || c.kind} ${index + 1}`;
       const mat = c.materialId || space.carcassMaterialId;
       const doorMat = c.doorMaterialId || space.doorMaterialId || mat;
       if (c.kind === "Backdrop") {
         for (let i=0;i<c.quantity;i++) addWallCovering(tag,mat,c.width,c.height);
-        continue;
+        return;
       }
-      if (c.kind === "Fluted panel" || c.kind === "Stone worktop") continue;
+      if (c.kind === "Fluted panel" || c.kind === "Stone worktop") return;
       if (c.kind === "Floating shelf") {
         add(tag, mat, c.width, c.depth, c.doubleThickness ? c.quantity * 2 : c.quantity);
-        continue;
+        return;
       }
       const internalW = Math.max(0, c.width - 3.6);
       const bodyH = Math.max(0, c.height - 3.6);
@@ -506,7 +506,7 @@ function generatedProjectPanels(space: Space, catalogue: CatalogueItem[]): Fabri
       add(`${tag} doors`, doorMat, c.width/Math.max(1,c.doors+c.glassDoors), bodyH, c.doors*c.quantity);
       add(`${tag} drawer fronts`, doorMat, internalW/Math.max(1,c.drawers), 20, c.drawers*c.quantity);
       add(`${tag} backs`, c.backMaterialId || space.backMaterialId, c.width, c.height, c.quantity);
-    }
+    });
   }
   if (space.projectType === "Bed") {
     const b = space.bed;
