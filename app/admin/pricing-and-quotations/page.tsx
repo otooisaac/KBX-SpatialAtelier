@@ -90,6 +90,26 @@ type DoorSpec = {
   slidingDoor: boolean; slidingSets: number;
 };
 
+type WardrobeBox = {
+  id: string; wallId: string; width: number; height: number; depth: number;
+  doors: number; glassDoors: number; drawers: number; shelves: number;
+  hangerRails: number; topCompartment: boolean; loft: boolean; hingesPerDoor: number;
+  drawerRail: DrawerRail; materialId: string; doorMaterialId: string; backMaterialId: string;
+};
+type TvComponent = {
+  id: string; wallId: string; name: string; kind: "Tall unit" | "TV console" | "Backdrop" | "Fluted panel" | "Floating shelf" | "Stone worktop";
+  width: number; height: number; depth: number; quantity: number; divisions: number; panelWidth: number; panelLength: number; panelUnitPrice: number; hingesPerDoor: number;
+  drawers: number; doors: number; glassDoors: number; shelves: number; doubleThickness: boolean;
+  materialId: string; doorMaterialId: string; backMaterialId: string;
+};
+type BedSpec = {
+  width: number; length: number; frameHeight: number; headboardHeight: number;
+  slatWidth: number; slatSpacing: number; centreRail: boolean; supportLegs: number;
+  bedsideDrawers: number; bedsideWidth: number; bedsideHeight: number; bedsideDepth: number;
+  wallCladding: boolean; wallCladdingWidth: number; wallCladdingHeight: number;
+  wallCladdingMaterial: "wood" | "pvc";
+};
+
 type Space = {
   id: string;
   name: string;
@@ -105,6 +125,9 @@ type Space = {
   fabricationPanels: FabricationPanel[];
   additionalMaterials: AdditionalMaterial[];
   door: DoorSpec;
+  wardrobeBoxes: WardrobeBox[];
+  tvComponents: TvComponent[];
+  bed: BedSpec;
 };
 
 type CostLine = KBXQuotationLine & { group: string };
@@ -227,6 +250,12 @@ const defaultSpace = (name = "Kitchen"): Space => {
     door: { width: 90, height: 210, quantity: 1, hingesPerDoor: 2,
       architraveWidth: 7, architraveThickness: 1.8, architraveUnitPrice: 0,
       slidingDoor: false, slidingSets: 0 },
+    wardrobeBoxes: [],
+    tvComponents: [],
+    bed: { width: 160, length: 200, frameHeight: 35, headboardHeight: 110,
+      slatWidth: 8, slatSpacing: 6, centreRail: true, supportLegs: 2,
+      bedsideDrawers: 0, bedsideWidth: 45, bedsideHeight: 45, bedsideDepth: 40,
+      wallCladding: false, wallCladdingWidth: 300, wallCladdingHeight: 240, wallCladdingMaterial: "wood" },
   };
 
   space.cabinets = [defaultCabinet("BC", space, wall.id)];
@@ -414,6 +443,91 @@ function countSheets(
   return { sheets: sheets.length, unplaceable };
 }
 
+function generatedProjectPanels(space: Space, catalogue: CatalogueItem[]): FabricationPanel[] {
+  const panels: FabricationPanel[] = [];
+  const add = (component: string, materialId: string, width: number, height: number, quantity = 1) => {
+    if (width > 0 && height > 0 && quantity > 0 && materialId) panels.push({ id: uid(), component, materialId, width, height, quantity, colour: "" });
+  };
+  const addWallCovering = (component: string, materialId: string, width: number, height: number) => {
+    if (!materialId || width <= 0 || height <= 0) return;
+    const material = catalogue.find(item => item.id === materialId);
+    const stock = parseBoardDimensions(material?.dimensions);
+    const maxW = Math.max(1,stock.width), maxH = Math.max(1,stock.height);
+    for (let y=0; y<height; y+=maxH) for (let x=0; x<width; x+=maxW) {
+      add(component,materialId,Math.min(maxW,width-x),Math.min(maxH,height-y),1);
+    }
+  };
+  if (space.projectType === "Wardrobe") {
+    for (const [index, box] of (space.wardrobeBoxes || []).entries()) {
+      const tag = `Wardrobe box ${index + 1}`;
+      const t = 1.8;
+      const internalW = Math.max(0, box.width - 2*t);
+      const carcassDepth = Math.max(0, box.depth - 3.6);
+      const bodyHeight = Math.max(0, box.height - (box.topCompartment ? 50 : 0));
+      add(`${tag} side panels`, box.materialId || space.carcassMaterialId, carcassDepth, bodyHeight, 2);
+      add(`${tag} top and bottom`, box.materialId || space.carcassMaterialId, internalW, carcassDepth, 2);
+      add(`${tag} internal shelves`, box.materialId || space.carcassMaterialId, internalW, carcassDepth, box.shelves);
+      add(`${tag} 4mm back`, box.backMaterialId || space.backMaterialId, box.width, bodyHeight, 1);
+      if (box.topCompartment) {
+        add(`${tag} luggage compartment divider`, box.materialId || space.carcassMaterialId, internalW, carcassDepth, 1);
+        add(`${tag} luggage compartment shelf`, box.materialId || space.carcassMaterialId, internalW, carcassDepth, 1);
+      }
+      add(`${tag} wooden doors`, box.doorMaterialId || space.doorMaterialId || box.materialId || space.carcassMaterialId, box.width / Math.max(1, box.doors + box.glassDoors), bodyHeight, box.doors);
+      add(`${tag} drawer fronts`, box.doorMaterialId || space.doorMaterialId || box.materialId || space.carcassMaterialId, internalW, 22, box.drawers);
+      add(`${tag} drawer sides`, box.materialId || space.carcassMaterialId, Math.max(0,carcassDepth-5), 15, box.drawers*2);
+      add(`${tag} drawer backs and bottoms`, box.materialId || space.carcassMaterialId, Math.max(0,internalW-3.6), Math.max(0,carcassDepth-5), box.drawers*2);
+      if (box.loft) {
+        add(`${tag} separate loft sides`, box.materialId || space.carcassMaterialId, carcassDepth, 50, 2);
+        add(`${tag} separate loft top and bottom`, box.materialId || space.carcassMaterialId, internalW, carcassDepth, 2);
+        add(`${tag} separate loft back`, box.backMaterialId || space.backMaterialId, box.width, 50, 1);
+      }
+    }
+  }
+  if (space.projectType === "TV Unit") {
+    for (const [index, c] of (space.tvComponents || []).entries()) {
+      const tag = `${c.name || c.kind} ${index + 1}`;
+      const mat = c.materialId || space.carcassMaterialId;
+      const doorMat = c.doorMaterialId || space.doorMaterialId || mat;
+      if (c.kind === "Backdrop") {
+        for (let i=0;i<c.quantity;i++) addWallCovering(tag,mat,c.width,c.height);
+        continue;
+      }
+      if (c.kind === "Fluted panel" || c.kind === "Stone worktop") continue;
+      if (c.kind === "Floating shelf") {
+        add(tag, mat, c.width, c.depth, c.doubleThickness ? c.quantity * 2 : c.quantity);
+        continue;
+      }
+      const internalW = Math.max(0, c.width - 3.6);
+      const bodyH = Math.max(0, c.height - 3.6);
+      add(`${tag} sides`, mat, c.depth, bodyH, 2*c.quantity);
+      add(`${tag} top and bottom`, mat, internalW, c.depth, 2*c.quantity);
+      add(`${tag} divisions`, mat, c.depth, bodyH, Math.max(0,c.divisions-1)*c.quantity);
+      add(`${tag} shelves`, mat, internalW, c.depth, c.shelves*c.quantity);
+      add(`${tag} doors`, doorMat, c.width/Math.max(1,c.doors+c.glassDoors), bodyH, c.doors*c.quantity);
+      add(`${tag} drawer fronts`, doorMat, internalW/Math.max(1,c.drawers), 20, c.drawers*c.quantity);
+      add(`${tag} backs`, c.backMaterialId || space.backMaterialId, c.width, c.height, c.quantity);
+    }
+  }
+  if (space.projectType === "Bed") {
+    const b = space.bed;
+    const mat = space.carcassMaterialId;
+    const sideRailLength = Math.max(0, b.length - 2*1.8);
+    const slats = Math.max(0, Math.floor((b.length + Math.max(0,b.slatSpacing)) / Math.max(0.1,b.slatWidth + Math.max(0,b.slatSpacing))));
+    add("Bed side rails", mat, sideRailLength, b.frameHeight, 2);
+    add("Bed head and foot rails", mat, Math.max(0,b.width-3.6), b.frameHeight, 2);
+    add("Bed support slats", mat, b.centreRail ? Math.max(0,(b.width-3.6)/2) : b.width, b.slatWidth, slats * (b.centreRail ? 2 : 1));
+    add("Double-thickness headboard (two bonded 18mm panels)", mat, b.width, b.headboardHeight, 2);
+    if (b.centreRail) add("Longitudinal centre support rail", mat, sideRailLength, 8, 1);
+    if (b.bedsideDrawers > 0) {
+      add("Bedside drawer carcass sides", mat, b.bedsideDepth, b.bedsideHeight, 2*b.bedsideDrawers);
+      add("Bedside drawer top and bottom", mat, b.bedsideWidth-3.6, b.bedsideDepth, 2*b.bedsideDrawers);
+      add("Bedside drawer fronts", space.doorMaterialId || mat, b.bedsideWidth, 20, b.bedsideDrawers);
+    }
+    if (b.wallCladding && b.wallCladdingMaterial === "wood") addWallCovering("Bed wall cladding", mat, b.wallCladdingWidth, b.wallCladdingHeight);
+  }
+  return panels;
+}
+
 function calculateFabricationSpace(
   space: Space,
   catalogue: CatalogueItem[]
@@ -434,7 +548,8 @@ function calculateFabricationSpace(
     }
   }
 
-  for (const panel of space.fabricationPanels || []) {
+  const scheduledPanels = space.projectType === "Full Interior" ? [] : [...(space.fabricationPanels || []), ...generatedProjectPanels(space, catalogue)];
+  for (const panel of scheduledPanels) {
     const width = Math.max(0, num(panel.width));
     const height = Math.max(0, num(panel.height));
     const quantity = Math.max(0, Math.floor(num(panel.quantity)));
@@ -465,6 +580,11 @@ function calculateFabricationSpace(
     }
   });
 
+  if (["Wardrobe","TV Unit","Bed"].includes(space.projectType) && scheduledPanels.length > 0) {
+    const edgingMetres = scheduledPanels.reduce((sum,panel)=>sum + (2*(panel.width+panel.height)/100)*Math.max(0,panel.quantity),0);
+    if (edgingMetres > 0) lines.push(makeLine("PVC edge banding (estimated panel perimeter)",Math.ceil(edgingMetres),"metre(s)",8,"processing","Planning allowance based on full panel perimeter; revise to the actual exposed edges in the final cut list."));
+  }
+
   if (space.projectType === "Door") {
     const door = space.door;
     const count = Math.max(0, Math.floor(num(door?.quantity, 1)));
@@ -475,6 +595,102 @@ function calculateFabricationSpace(
     if (architraveRun > 0 && num(door?.architraveUnitPrice) > 0) {
       lines.push(makeLine(`Door architrave (${num(door?.architraveThickness, 1.8)}mm thick × ${num(door?.architraveWidth, 7)}cm face)`, architraveRun, "metre(s)", num(door?.architraveUnitPrice), "materials"));
     } else if (architraveRun > 0) warnings.push("Door architrave: enter its price per metre or add it as an additional material.");
+  }
+
+  if (space.projectType === "Wardrobe") {
+    let railMetres = 0, hangerCorners = 0, hingeCount = 0, railPairs = 0;
+    for (const box of space.wardrobeBoxes || []) {
+      const internalWidth = Math.max(0, box.width - 3.6);
+      railMetres += (internalWidth / 100) * Math.max(0, box.hangerRails);
+      hangerCorners += Math.max(0, box.hangerRails) * 2;
+      hingeCount += Math.max(0, box.doors + box.glassDoors) * Math.max(0, Math.floor(box.hingesPerDoor ?? 2));
+      railPairs += Math.max(0, box.drawers);
+      if (box.glassDoors > 0) {
+        const glassWidth = box.width / Math.max(1, box.doors + box.glassDoors);
+        const glassArea = glassWidth * box.height * box.glassDoors / 10000;
+        const glassItem = findItem(catalogue,["glass"]);
+        if (glassItem) lines.push(makeLine("Wardrobe glass panels (40 × 240cm stock planning)", Math.ceil(glassArea / 0.96), "sheet(s)", itemPrice(glassItem), "materials", `${glassArea.toFixed(2)}m² glass required; stock reference 40 × 240cm`));
+        else warnings.push("Wardrobe glass doors selected; add the 40 × 240cm glass stock and price to the catalogue or Additional materials.");
+        warnings.push("Wardrobe glass doors: add the selected aluminium frame/profile price under Additional materials; the estimator has calculated glass stock separately.");
+      }
+      if (box.width > 0 && box.wallId) {
+        const wall = space.walls.find(w => w.id === box.wallId);
+        if (wall) {
+          const run = (space.wardrobeBoxes || []).filter(b => b.wallId === box.wallId).reduce((n,b) => n+b.width,0);
+          if (run > wall.length + 0.001) warnings.push(`${wall.name}: wardrobe boxes occupy ${run.toFixed(1)}cm, exceeding the ${wall.length}cm wall length.`);
+          if (box.height + (box.loft ? 50 : 0) > wall.height) warnings.push(`${wall.name}: wardrobe plus separate loft reaches ${box.height + (box.loft ? 50 : 0)}cm, exceeding wall height ${wall.height}cm.`);
+        }
+      }
+    }
+    if (railMetres > 0) lines.push(makeLine("Wardrobe hanger rail (GH₵120 per 3m stock length)", Math.ceil(railMetres/3), "3m length(s)", 120, "hardware", `${railMetres.toFixed(2)} linear metres required; internal width excludes 18mm side boards`));
+    for (const box of space.wardrobeBoxes || []) {
+      if (box.shelves > 0 && box.width > 75) warnings.push(`Wardrobe box ${box.width}cm wide: shelf span exceeds the 75cm planning range for an 18mm shelf; add a centre divider or specify thicker/reinforced shelving.`);
+      if (box.hangerRails > 0 && box.width > 100) warnings.push(`Wardrobe box ${box.width}cm wide: provide an intermediate hanger-rail support; avoid unsupported spans over approximately 90–100cm.`);
+    }
+    const wardrobeScrews = findItem(catalogue,["screw"]);
+    if ((space.wardrobeBoxes||[]).length > 0) {
+      if (wardrobeScrews) lines.push(makeLine("Wardrobe assembly screws (provisional one catalogue pack per box)",(space.wardrobeBoxes||[]).length,wardrobeScrews.unit||"pack(s)",itemPrice(wardrobeScrews),"hardware","Confirm actual screw type, pack size and fixing schedule before fabrication."));
+      else warnings.push("Wardrobe assembly screws: add the selected screw pack to the catalogue or Additional materials; quantity depends on the final fixing schedule.");
+    }
+    if (hangerCorners > 0) lines.push(makeLine("Wardrobe hanger rail end corners", hangerCorners, "piece(s)", 6, "hardware"));
+    if (hingeCount > 0) lines.push(makeLine("Wardrobe hinges (2 physical hinges per pack)", Math.ceil(hingeCount/2), "pack(s)", 50, "hardware"));
+    if (railPairs > 0) lines.push(makeLine("Wardrobe drawer rail pairs", railPairs, "pair(s)", 230, "hardware"));
+    for (const box of space.wardrobeBoxes || []) if (box.height > 200 && (box.doors + box.glassDoors) > 0 && box.hingesPerDoor < 4) warnings.push(`Tall wardrobe door (${box.height}cm): ${box.hingesPerDoor} hinges selected per door. Consider 4 hinges for a 240cm door, subject to actual door weight and manufacturer guidance.`);
+  }
+  if (space.projectType === "Bed") {
+    const b = space.bed;
+    const slats = Math.max(0, Math.floor((b.length + Math.max(0,b.slatSpacing)) / Math.max(0.1,b.slatWidth + Math.max(0,b.slatSpacing)))) * (b.centreRail ? 2 : 1);
+    if (slats > 0) lines.push(makeLine("Bed support slats", slats, "piece(s)", 0, "materials", `${b.slatWidth}cm slat width; ${b.slatSpacing}cm clear spacing; calculated across ${b.length}cm bed length. Select a priced timber/board material to cost these.`));
+    if (!space.carcassMaterialId) warnings.push("Bed frame: select a suitable board/timber material in Default materials. No timber price has been assumed.");
+    const bedScrews = findItem(catalogue,["screw"]);
+    if (bedScrews) lines.push(makeLine("Bed frame assembly screws",1,bedScrews.unit||"pack(s)",itemPrice(bedScrews),"hardware","Confirm actual screw type and quantity against the final fixing schedule."));
+    else warnings.push("Bed frame screws: add the selected screw pack to the catalogue or Additional materials.");
+    if (b.centreRail) lines.push(makeLine("Bed centre support legs", Math.max(1,b.supportLegs), "piece(s)", 0, "hardware", "Centre longitudinal rail selected; enter leg cost under Additional materials if not in catalogue."));
+    if (b.bedsideDrawers > 0) lines.push(makeLine("Bedside drawer rail pairs", b.bedsideDrawers, "pair(s)", 230, "hardware"));
+    if (b.slatSpacing > 9) warnings.push("Bed slat gap exceeds 9cm. Check the mattress manufacturer's maximum permitted slat spacing before fabrication.");
+    if (b.width >= 140 && !b.centreRail) warnings.push("Wide bed selected without a centre support rail. A centre rail and support legs are recommended for wider frames.");
+    if (b.wallCladding && b.wallCladdingMaterial === "pvc") {
+      const pvc = findItem(catalogue,["pvc","panel"]);
+      if (pvc) lines.push(makeLine("PVC wall cladding panels (15 × 240cm catalogue item)", Math.ceil(b.wallCladdingWidth/15)*Math.ceil(b.wallCladdingHeight/240), "panel(s)", itemPrice(pvc), "materials"));
+      else warnings.push("PVC wall cladding: add the 15 × 240cm PVC panel to the catalogue or enter it under Additional materials.");
+    }
+  }
+  if (space.projectType === "TV Unit") {
+    for (const c of space.tvComponents || []) {
+      if (c.kind === "Stone worktop") {
+        const stone = findItem(catalogue,["stone"]);
+        const sheets = Math.ceil(Math.max(0,c.width)/840);
+        if (sheets > 0) lines.push(makeLine("TV unit stone worktop (60cm strip yield; approx. 180 × 280cm sheet)",sheets,"sheet(s)",stone?itemPrice(stone):3500,"materials",`${c.width}cm worktop run; estimated coverage 840cm per sheet`));
+      }
+      if (c.kind === "Fluted panel") {
+        const panelWidth = Math.max(1,c.panelWidth || 16), panelLength = Math.max(1,c.panelLength || 305);
+        const count = Math.ceil(c.width / panelWidth) * Math.ceil(c.height / panelLength) * Math.max(1,c.quantity);
+        lines.push(makeLine(`WPC fluted wall panels (${panelWidth} × ${panelLength}cm)`, count, "panel(s)", Math.max(0,c.panelUnitPrice ?? 95), "materials", "Editable planning dimensions and price; verify supplier specification before quotation."));
+      }
+      if (c.glassDoors > 0) {
+        const glassArea = (c.width/Math.max(1,c.doors+c.glassDoors))*c.height*c.glassDoors*c.quantity/10000;
+        const glassItem = findItem(catalogue,["glass"]);
+        if (glassItem) lines.push(makeLine("TV unit glass panels (40 × 240cm stock)", Math.ceil(glassArea/0.96), "sheet(s)", itemPrice(glassItem), "materials", `${glassArea.toFixed(2)}m² required`));
+        else warnings.push(`${c.name}: glass doors selected; add 40 × 240cm glass stock/price under Additional materials or catalogue.`);
+      }
+      const hinges = (c.doors+c.glassDoors)*c.quantity*Math.max(0,Math.floor(c.hingesPerDoor ?? 2));
+      if (hinges>0) lines.push(makeLine(`${c.name} door hinges`,Math.ceil(hinges/2),"pack(s)",50,"hardware","Two physical hinges per GH₵50 pack; verify final count against door weight and hinge manufacturer guidance."));
+      if (c.drawers>0) lines.push(makeLine(`${c.name} drawer rail pairs`,c.drawers*c.quantity,"pair(s)",230,"hardware"));
+      if (c.height > 200 && c.kind === "Tall unit" && c.doors > 0 && c.hingesPerDoor < 4) warnings.push(`${c.name}: ${c.hingesPerDoor} hinges selected per door. Consider 4 for a door above 200cm, subject to door weight and the hinge manufacturer's chart.`);
+      const wall = space.walls.find(w=>w.id===c.wallId);
+      if (wall && c.height > wall.height) warnings.push(`${wall.name}: ${c.name} height ${c.height}cm exceeds wall height ${wall.height}cm.`);
+      if (c.glassDoors > 0) warnings.push(`${c.name}: add the selected glass frame/profile price under Additional materials.`);
+    }
+    const tvCabinetCount = (space.tvComponents||[]).filter(c=>["Tall unit","TV console"].includes(c.kind)).reduce((n,c)=>n+c.quantity,0);
+    const tvScrews = findItem(catalogue,["screw"]);
+    if (tvCabinetCount > 0) {
+      if (tvScrews) lines.push(makeLine("TV unit assembly screws (provisional one catalogue pack per cabinet component)",tvCabinetCount,tvScrews.unit||"pack(s)",itemPrice(tvScrews),"hardware","Confirm screw type, pack size and final fixing schedule."));
+      else warnings.push("TV unit assembly screws: add the selected screw pack to the catalogue or Additional materials.");
+    }
+    for (const wall of space.walls) {
+      const wallRun = (space.tvComponents||[]).filter(c=>c.wallId===wall.id && ["Tall unit","TV console"].includes(c.kind)).reduce((sum,c)=>sum+c.width*c.quantity,0);
+      if (wallRun > wall.length + 0.001) warnings.push(`${wall.name}: TV console and tall units occupy ${wallRun.toFixed(1)}cm, exceeding the ${wall.length}cm wall length.`);
+    }
   }
 
   for (const extra of space.additionalMaterials || []) {
@@ -1699,6 +1915,10 @@ export default function PricingAndQuotationsPage() {
           calculation.space.notes,
           calculation.space.projectType === "Kitchen" ? `Wall specifications: ${wallDescription}` : "",
           calculation.space.projectType === "Door" ? `Door specifications: ${calculation.space.door?.quantity || 1} door(s), ${calculation.space.door?.width || 90}W × ${calculation.space.door?.height || 210}H cm; two bonded 18mm boards per leaf; ${calculation.space.door?.hingesPerDoor ?? 2} hinges per door; architrave ${calculation.space.door?.architraveThickness ?? 1.8}mm thick × ${calculation.space.door?.architraveWidth ?? 7}cm face${calculation.space.door?.slidingDoor ? `; ${calculation.space.door?.slidingSets || 0} sliding mechanism set(s)` : ""}` : "",
+          calculation.space.projectType === "Wardrobe" ? `Wardrobe boxes: ${(calculation.space.wardrobeBoxes||[]).map((b,i)=>`Box ${i+1} on ${calculation.space.walls.find(w=>w.id===b.wallId)?.name||"Wall"}: ${b.width}W × ${b.height}H × ${b.depth}D cm; ${b.doors} wooden doors, ${b.glassDoors} glass doors, ${b.drawers} drawers, ${b.shelves} shelves, ${b.hangerRails} hanger rails${b.topCompartment?", 50cm luggage compartment":""}${b.loft?", separate 50cm loft":""}`).join("; ")}` : "",
+          calculation.space.projectType === "TV Unit" ? `TV components: ${(calculation.space.tvComponents||[]).map(c=>`${c.name} (${c.kind}) on ${calculation.space.walls.find(w=>w.id===c.wallId)?.name||"Wall"}: ${c.width}W × ${c.height}H × ${c.depth}D cm`).join("; ")}` : "",
+          calculation.space.projectType === "Bed" ? `Bed: ${calculation.space.bed.width}W × ${calculation.space.bed.length}L cm; frame height ${calculation.space.bed.frameHeight}cm; headboard ${calculation.space.bed.headboardHeight}cm; slats ${calculation.space.bed.slatWidth}cm wide at ${calculation.space.bed.slatSpacing}cm gaps; centre rail ${calculation.space.bed.centreRail?"included":"not included"}` : "",
+
           cabinetDescription ? `Cabinet specifications:\n${cabinetDescription}` : "",
           panelDescription ? `Component panel schedule:\n${panelDescription}` : "",
         ]
@@ -2741,6 +2961,35 @@ export default function PricingAndQuotationsPage() {
                 </div>
                 <div className="rounded-xl border bg-white p-5"><h3 className="font-bold">Door production notes</h3><p className="mt-2 text-sm text-neutral-600">Select the 18mm door board under Default materials. Hinges are GH₵50 per pack of two physical hinges. Sliding mechanisms are GH₵1,500 per set. Locks, handles and other hardware can be added under Additional materials.</p></div>
               </div>
+            ) : activeSpace.projectType === "Wardrobe" ? (
+              <div className="space-y-5">
+                <div className="rounded-xl border bg-white p-5"><div className="flex items-center justify-between gap-3"><h3 className="font-semibold">Site wall dimensions</h3><button onClick={addWall} className="rounded-lg border px-3 py-2 text-xs font-semibold">+ Add wall</button></div>{activeSpace.walls.map(w=><div key={w.id} className="mt-3 grid gap-2 sm:grid-cols-4"><label><span className={labelClass}>Wall name</span><input className={inputClass} value={w.name} onChange={e=>updateSpace(activeSpace.id,space=>({...space,walls:space.walls.map(x=>x.id===w.id?{...x,name:e.target.value}:x)}))}/></label><label><span className={labelClass}>Length (cm)</span><input className={inputClass} type="number" value={w.length} onChange={e=>updateSpace(activeSpace.id,space=>({...space,walls:space.walls.map(x=>x.id===w.id?{...x,length:num(e.target.value)}:x)}))}/></label><label><span className={labelClass}>Height (cm)</span><input className={inputClass} type="number" value={w.height} onChange={e=>updateSpace(activeSpace.id,space=>({...space,walls:space.walls.map(x=>x.id===w.id?{...x,height:num(e.target.value)}:x)}))}/></label><div className="flex items-end"><button onClick={()=>removeWall(w.id)} className="mb-1 text-xs text-red-700">Remove wall</button></div></div>)}</div>
+                <div className="rounded-xl border bg-white p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">{activeSpace.name} – wardrobe wall and box planner</h2><p className="mt-1 text-sm text-neutral-600">Add individual wardrobe boxes to a selected wall. Default box dimensions are 60W × 240H × 60D cm. Depth includes the door; internal depth is reduced for the back and front construction. Top luggage compartment is 50cm high.</p></div><button onClick={() => updateSpace(activeSpace.id, space => ({...space, wardrobeBoxes:[...(space.wardrobeBoxes||[]), {id:uid(),wallId:space.walls[0]?.id||"",width:60,height:240,depth:60,doors:2,glassDoors:0,drawers:0,shelves:0,hangerRails:0,topCompartment:false,loft:false,hingesPerDoor:2,drawerRail:"undermount",materialId:space.carcassMaterialId,doorMaterialId:space.doorMaterialId,backMaterialId:space.backMaterialId}]}))} className="rounded-lg bg-red-800 px-4 py-2 text-sm font-semibold text-white">+ Add wardrobe box</button></div>
+                </div>
+                {(activeSpace.wardrobeBoxes||[]).map((box,index)=><div key={box.id} className="rounded-xl border bg-white p-4"><div className="mb-3 flex items-center justify-between"><strong>Wardrobe box {index+1}</strong><button onClick={()=>updateSpace(activeSpace.id,space=>({...space,wardrobeBoxes:space.wardrobeBoxes.filter(b=>b.id!==box.id)}))} className="text-xs font-semibold text-red-700">Remove box</button></div><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <label><span className={labelClass}>Wall</span><select className={inputClass} value={box.wallId} onChange={e=>updateSpace(activeSpace.id,space=>({...space,wardrobeBoxes:space.wardrobeBoxes.map(b=>b.id===box.id?{...b,wallId:e.target.value}:b)}))}>{activeSpace.walls.map(w=><option key={w.id} value={w.id}>{w.name} – {w.length}cm</option>)}</select></label>
+                  {([["Width (cm)","width"],["Height (cm)","height"],["Depth incl. doors (cm)","depth"],["Wooden doors","doors"],["Glass doors","glassDoors"],["Drawers","drawers"],["Internal shelves","shelves"],["Hanger rails per box","hangerRails"],["Hinges per door","hingesPerDoor"]] as const).map(([label,key])=><label key={key}><span className={labelClass}>{label}</span><input className={inputClass} type="number" min="0" step="1" value={box[key]} onChange={e=>updateSpace(activeSpace.id,space=>({...space,wardrobeBoxes:space.wardrobeBoxes.map(b=>b.id===box.id?{...b,[key]:Math.max(0,num(e.target.value))}:b)}))}/></label>)}
+                  <label><span className={labelClass}>Drawer rail type</span><select className={inputClass} value={box.drawerRail} onChange={e=>updateSpace(activeSpace.id,space=>({...space,wardrobeBoxes:space.wardrobeBoxes.map(b=>b.id===box.id?{...b,drawerRail:e.target.value as DrawerRail}:b)}))}><option value="undermount">Undermount</option><option value="standard">Standard</option><option value="push">Push-to-open</option></select></label>
+                  <label><span className={labelClass}>Carcass board</span><select className={inputClass} value={box.materialId||activeSpace.carcassMaterialId} onChange={e=>updateSpace(activeSpace.id,space=>({...space,wardrobeBoxes:space.wardrobeBoxes.map(b=>b.id===box.id?{...b,materialId:e.target.value}:b)}))}><option value="">Select board</option>{boardItems.filter(i=>/18mm/i.test(`${itemName(i)} ${i.thickness||""}`)).map(i=><option key={i.id} value={i.id}>{itemName(i)} – {money(itemPrice(i))}</option>)}</select></label>
+                  <label><span className={labelClass}>Door board</span><select className={inputClass} value={box.doorMaterialId||activeSpace.doorMaterialId} onChange={e=>updateSpace(activeSpace.id,space=>({...space,wardrobeBoxes:space.wardrobeBoxes.map(b=>b.id===box.id?{...b,doorMaterialId:e.target.value}:b)}))}><option value="">Use default door board</option>{boardItems.filter(i=>/18mm/i.test(`${itemName(i)} ${i.thickness||""}`)).map(i=><option key={i.id} value={i.id}>{itemName(i)} – {money(itemPrice(i))}</option>)}</select></label>
+                  <label className="flex items-center gap-2 pt-6 text-sm"><input type="checkbox" checked={box.topCompartment} onChange={e=>updateSpace(activeSpace.id,space=>({...space,wardrobeBoxes:space.wardrobeBoxes.map(b=>b.id===box.id?{...b,topCompartment:e.target.checked}:b)}))}/>50cm top luggage compartment</label>
+                  <label className="flex items-center gap-2 pt-6 text-sm"><input type="checkbox" checked={box.loft} onChange={e=>updateSpace(activeSpace.id,space=>({...space,wardrobeBoxes:space.wardrobeBoxes.map(b=>b.id===box.id?{...b,loft:e.target.checked}:b)}))}/>Separate 50cm loft cabinet above</label>
+                </div><p className="mt-3 rounded-lg bg-neutral-50 p-3 text-xs text-neutral-600">Internal hanger width: {Math.max(0,box.width-3.6).toFixed(1)}cm. Estimated hanger rail: {((Math.max(0,box.width-3.6)/100)*box.hangerRails).toFixed(2)}m. Tall doors use a 4-hinge planning allowance; confirm against door weight and hinge maker's chart.</p></div>)}
+                {!(activeSpace.wardrobeBoxes||[]).length&&<p className="rounded-xl border border-dashed p-5 text-sm text-neutral-500">No wardrobe boxes yet. Add a box to begin the wall layout.</p>}
+                <div className="rounded-xl border bg-white p-4"><h3 className="font-semibold">Wall capacity</h3>{activeSpace.walls.map(w=>{const run=(activeSpace.wardrobeBoxes||[]).filter(b=>b.wallId===w.id).reduce((n,b)=>n+b.width,0);return <p key={w.id} className="mt-2 text-sm">{w.name}: {run.toFixed(1)}cm used of {w.length}cm ({Math.max(0,w.length-run).toFixed(1)}cm remaining)</p>})}<p className="mt-2 text-xs text-neutral-500">Hanger rails are aggregated across boxes and rounded up to 3m stock lengths. Hanger rail: GH₵120/3m; hanger corners: GH₵6 each.</p></div>
+              </div>
+            ) : activeSpace.projectType === "TV Unit" ? (
+              <div className="space-y-5"><div className="rounded-xl border bg-white p-5"><div className="flex items-center justify-between gap-3"><h3 className="font-semibold">Site wall dimensions</h3><button onClick={addWall} className="rounded-lg border px-3 py-2 text-xs font-semibold">+ Add wall</button></div>{activeSpace.walls.map(w=><div key={w.id} className="mt-3 grid gap-2 sm:grid-cols-4"><label><span className={labelClass}>Wall name</span><input className={inputClass} value={w.name} onChange={e=>updateSpace(activeSpace.id,space=>({...space,walls:space.walls.map(x=>x.id===w.id?{...x,name:e.target.value}:x)}))}/></label><label><span className={labelClass}>Length (cm)</span><input className={inputClass} type="number" value={w.length} onChange={e=>updateSpace(activeSpace.id,space=>({...space,walls:space.walls.map(x=>x.id===w.id?{...x,length:num(e.target.value)}:x)}))}/></label><label><span className={labelClass}>Height (cm)</span><input className={inputClass} type="number" value={w.height} onChange={e=>updateSpace(activeSpace.id,space=>({...space,walls:space.walls.map(x=>x.id===w.id?{...x,height:num(e.target.value)}:x)}))}/></label><div className="flex items-end"><button onClick={()=>removeWall(w.id)} className="mb-1 text-xs text-red-700">Remove wall</button></div></div>)}</div><div className="rounded-xl border bg-white p-5"><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">{activeSpace.name} – TV media wall planner</h2><p className="mt-1 text-sm text-neutral-600">Build the media wall from tall units, TV consoles, backdrops, fluted panels and floating shelves. Enter real equipment dimensions and keep ventilation, cable access and service clearances in the notes.</p></div><button onClick={()=>updateSpace(activeSpace.id,space=>({...space,tvComponents:[...(space.tvComponents||[]),{id:uid(),wallId:space.walls[0]?.id||"",name:"TV console",kind:"TV console",width:180,height:45,depth:45,quantity:1,divisions:3,panelWidth:16,panelLength:305,panelUnitPrice:95,hingesPerDoor:2,drawers:2,doors:0,glassDoors:0,shelves:1,doubleThickness:false,materialId:space.carcassMaterialId,doorMaterialId:space.doorMaterialId,backMaterialId:space.backMaterialId}]}))} className="rounded-lg bg-red-800 px-4 py-2 text-sm font-semibold text-white">+ Add TV component</button></div></div>
+                {(activeSpace.tvComponents||[]).map((c,index)=><div key={c.id} className="rounded-xl border bg-white p-4"><div className="mb-3 flex justify-between"><strong>Component {index+1}</strong><button onClick={()=>updateSpace(activeSpace.id,space=>({...space,tvComponents:space.tvComponents.filter(x=>x.id!==c.id)}))} className="text-xs text-red-700">Remove</button></div><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><label><span className={labelClass}>Component name</span><input className={inputClass} value={c.name} onChange={e=>updateSpace(activeSpace.id,space=>({...space,tvComponents:space.tvComponents.map(x=>x.id===c.id?{...x,name:e.target.value}:x)}))}/></label><label><span className={labelClass}>Type</span><select className={inputClass} value={c.kind} onChange={e=>updateSpace(activeSpace.id,space=>({...space,tvComponents:space.tvComponents.map(x=>x.id===c.id?{...x,kind:e.target.value as TvComponent["kind"]}:x)}))}>{["Tall unit","TV console","Backdrop","Fluted panel","Floating shelf","Stone worktop"].map(v=><option key={v}>{v}</option>)}</select></label><label><span className={labelClass}>Wall</span><select className={inputClass} value={c.wallId} onChange={e=>updateSpace(activeSpace.id,space=>({...space,tvComponents:space.tvComponents.map(x=>x.id===c.id?{...x,wallId:e.target.value}:x)}))}>{activeSpace.walls.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</select></label>{([["Width (cm)","width"],["Height (cm)","height"],["Depth (cm)","depth"],["Quantity","quantity"],["Fluted panel width (cm)","panelWidth"],["Fluted panel length (cm)","panelLength"],["Fluted panel unit price (GH₵)","panelUnitPrice"],["Hinges per door","hingesPerDoor"],["Internal divisions","divisions"],["Drawers","drawers"],["Wooden doors","doors"],["Glass doors","glassDoors"],["Shelves","shelves"]] as const).map(([label,key])=><label key={key}><span className={labelClass}>{label}</span><input className={inputClass} type="number" min="0" value={c[key]} onChange={e=>updateSpace(activeSpace.id,space=>({...space,tvComponents:space.tvComponents.map(x=>x.id===c.id?{...x,[key]:Math.max(0,num(e.target.value))}:x)}))}/></label>)}<label className="flex items-center gap-2 pt-6 text-sm"><input type="checkbox" checked={c.doubleThickness} onChange={e=>updateSpace(activeSpace.id,space=>({...space,tvComponents:space.tvComponents.map(x=>x.id===c.id?{...x,doubleThickness:e.target.checked}:x)}))}/>Double 18mm floating shelf</label><label><span className={labelClass}>Material</span><select className={inputClass} value={c.materialId||activeSpace.carcassMaterialId} onChange={e=>updateSpace(activeSpace.id,space=>({...space,tvComponents:space.tvComponents.map(x=>x.id===c.id?{...x,materialId:e.target.value}:x)}))}><option value="">Select board</option>{boardItems.map(i=><option key={i.id} value={i.id}>{itemName(i)} – {money(itemPrice(i))}</option>)}</select></label></div></div>)}
+                <div className="rounded-xl border bg-white p-4"><h3 className="font-semibold">Media equipment, ventilation and installation notes</h3><textarea className={`${inputClass} mt-3`} rows={4} value={activeSpace.notes} onChange={e=>updateSpace(activeSpace.id,space=>({...space,notes:e.target.value}))} placeholder="TV width/height, soundbar, decoder, console, router, ventilation openings, cable routes, access panels, wall construction and fixing requirements…"/><p className="mt-2 text-xs text-neutral-500">Fluted panel planning default: 16 × 305cm WPC at GH₵95 each. This is a provisional editable estimate; confirm exact supplier dimensions and price before issuing a quotation. PVC 15 × 240cm catalogue panels remain separate.</p></div>
+              </div>
+            ) : activeSpace.projectType === "Bed" ? (
+              <div className="space-y-5"><div className="rounded-xl border bg-white p-5"><h2 className="text-lg font-bold">{activeSpace.name} – bed frame estimator</h2><p className="mt-1 text-sm text-neutral-600">Set the mattress/frame dimensions, bed height, double-thickness headboard and slat spacing. Slat count is calculated from bed length; use the mattress maker's spacing requirement where available.</p><div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{([["Bed width (cm)","width"],["Bed length (cm)","length"],["Frame height (cm)","frameHeight"],["Headboard height (cm)","headboardHeight"],["Slat width (cm)","slatWidth"],["Clear slat spacing (cm)","slatSpacing"],["Centre support legs","supportLegs"],["Bedside drawer count","bedsideDrawers"],["Bedside width (cm)","bedsideWidth"],["Bedside height (cm)","bedsideHeight"],["Bedside depth (cm)","bedsideDepth"]] as const).map(([label,key])=><label key={key}><span className={labelClass}>{label}</span><input className={inputClass} type="number" min="0" value={activeSpace.bed[key]} onChange={e=>updateSpace(activeSpace.id,space=>({...space,bed:{...space.bed,[key]:Math.max(0,num(e.target.value))}}))}/></label>)}</div><label className="mt-4 flex items-center gap-2 text-sm"><input type="checkbox" checked={activeSpace.bed.centreRail} onChange={e=>updateSpace(activeSpace.id,space=>({...space,bed:{...space.bed,centreRail:e.target.checked}}))}/>Include longitudinal centre support rail</label><div className="mt-4 rounded-lg bg-neutral-50 p-3 text-sm">Calculated support slats: <strong>{Math.max(0,Math.floor((activeSpace.bed.length+activeSpace.bed.slatSpacing)/Math.max(.1,activeSpace.bed.slatWidth+activeSpace.bed.slatSpacing)))*(activeSpace.bed.centreRail?2:1)}</strong> at {activeSpace.bed.slatWidth}cm wide with {activeSpace.bed.slatSpacing}cm clear gaps. Headboard: {activeSpace.bed.width}W × {activeSpace.bed.headboardHeight}H cm, two bonded 18mm panels.</div></div>
+                <div className="rounded-xl border bg-white p-5"><h3 className="font-semibold">Wall cladding</h3><label className="mt-3 flex items-center gap-2 text-sm"><input type="checkbox" checked={activeSpace.bed.wallCladding} onChange={e=>updateSpace(activeSpace.id,space=>({...space,bed:{...space.bed,wallCladding:e.target.checked}}))}/>Include wall cladding behind bed</label>{activeSpace.bed.wallCladding&&<div className="mt-3 grid gap-3 sm:grid-cols-3"><label><span className={labelClass}>Cladding width (cm)</span><input className={inputClass} type="number" value={activeSpace.bed.wallCladdingWidth} onChange={e=>updateSpace(activeSpace.id,space=>({...space,bed:{...space.bed,wallCladdingWidth:num(e.target.value)}}))}/></label><label><span className={labelClass}>Cladding height (cm)</span><input className={inputClass} type="number" value={activeSpace.bed.wallCladdingHeight} onChange={e=>updateSpace(activeSpace.id,space=>({...space,bed:{...space.bed,wallCladdingHeight:num(e.target.value)}}))}/></label><label><span className={labelClass}>Cladding material</span><select className={inputClass} value={activeSpace.bed.wallCladdingMaterial} onChange={e=>updateSpace(activeSpace.id,space=>({...space,bed:{...space.bed,wallCladdingMaterial:e.target.value as "wood"|"pvc"}}))}><option value="wood">Wood board</option><option value="pvc">PVC 15 × 240cm panels</option></select></label></div>}<p className="mt-3 text-xs text-neutral-500">No timber price is assumed for slats or centre rails. Select a suitable material or add the correct timber cost under Additional materials. Slat gap should follow the mattress manufacturer's specification; the default 6cm is conservative.</p></div>
+              </div>
+            ) : activeSpace.projectType === "Full Interior" ? (
+              <div className="space-y-5"><div className="rounded-xl border bg-white p-5"><h2 className="text-lg font-bold">{activeSpace.name} – interior decoration and accessories</h2><p className="mt-2 text-sm text-neutral-600">Full Interior is an item-based decoration and accessories schedule, not a cabinet or carcass fabrication estimator. Add each room as a separate space and list furniture, lighting, décor, soft furnishings, mirrors, sanitary accessories, artwork and other supplied items under Additional materials. No generic panel cutting, board nesting or kitchen hardware is generated.</p><div className="mt-3 grid gap-2 sm:grid-cols-2">{["Living room","Bedroom","Kitchen","Bathroom","Dining","Entrance / foyer","Office","Outdoor"].map(room=><button key={room} onClick={()=>updateSpace(activeSpace.id,space=>({...space,name:room}))} className="rounded-lg border px-3 py-2 text-left text-sm hover:border-red-700">Set room: {room}</button>)}</div></div><div className="rounded-xl border bg-white p-5"><h3 className="font-semibold">Decoration / accessory items</h3><p className="mt-2 text-sm text-neutral-600">Use the Additional materials section below to select catalogue items or enter a manual description, quantity, unit and price. These lines will be itemized in both internal costing and the customer quotation.</p></div></div>
             ) : (
               <div className="space-y-5">
                 <div className="rounded-xl border bg-white p-5">
