@@ -22,7 +22,19 @@ export type KBXQuotationSpace = {
   id: string;
   name: string;
   projectType: string;
+  /** Client-facing grouped lines for this space. */
   lines: KBXQuotationLine[];
+  /** Full item-by-item estimator costs for the internal report. */
+  internalLines?: KBXQuotationLine[];
+  /** Exact panel sizes used by the estimator's stock-sheet nesting. */
+  cutList?: Array<{
+    component: string;
+    material: string;
+    thickness?: string;
+    dimensions: string;
+    quantity: number;
+    colour?: string;
+  }>;
   mainProjectCost: number;
   markup: number;
   discount: number;
@@ -79,13 +91,14 @@ const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2;
 const FOOTER_LIMIT = 54;
 
 const GROUPS: Array<{ key: string; label: string }> = [
+  { key: "production", label: "PRODUCTION PACKAGE" },
   { key: "materials", label: "MATERIALS AND BOARDS" },
   { key: "hardware", label: "HARDWARE AND FITTINGS" },
+  { key: "accessory", label: "ACCESSORIES" },
   { key: "processing", label: "FABRICATION AND PROCESSING" },
   { key: "worktop", label: "WORKTOPS" },
   { key: "glass", label: "GLASS" },
   { key: "glass-profile", label: "GLASS PROFILES" },
-  { key: "accessory", label: "ACCESSORIES" },
 ];
 
 const money = (value: number) =>
@@ -207,7 +220,6 @@ async function embedBrandLogo(pdf: PDFDocument): Promise<PDFImage | undefined> {
     return undefined;
   }
 }
-
 function drawBrandHeader(
   page: PDFPage,
   bold: PDFFont,
@@ -350,25 +362,32 @@ function groupTotal(lines: KBXQuotationLine[], group: string) {
 }
 
 function orderedGroups(lines: KBXQuotationLine[]) {
-  const known = GROUPS.map((group) => group.key);
-  const excluded = ["labour", "transport", "service", "markup", "discount"];
-  
-  const unknown = Array.from(
-    new Set(
-      lines
-        .map((line) => line.group)
-        .filter(
-          (group) =>
-            group &&
-            !known.includes(group) &&
-            !excluded.includes(group)
-        )
-    )
+  const excluded = new Set([
+    "labour",
+    "transport",
+    "service",
+    "markup",
+    "discount",
+  ]);
+
+  const groups = new Map(
+    GROUPS.map((group) => [group.key, group])
   );
-  return [
-    ...GROUPS,
-    ...unknown.map((key) => ({ key, label: key.replace(/[-_]/g, " ").toUpperCase() })),
-  ];
+
+  for (const line of lines) {
+    const key = line.group?.trim();
+
+    if (!key || excluded.has(key.toLowerCase()) || groups.has(key)) {
+      continue;
+    }
+
+    groups.set(key, {
+      key,
+      label: key.replace(/[-_]/g, " ").toUpperCase(),
+    });
+  }
+
+  return Array.from(groups.values());
 }
 
 function drawWrappedNote(
@@ -396,7 +415,6 @@ function drawWrappedNote(
   );
   return y - height - 7;
 }
-
 function drawLineRow(
   page: PDFPage,
   line: KBXQuotationLine,
@@ -552,7 +570,6 @@ function drawPaymentTerms(
     .slice(0, 2).forEach((line, index) => drawText(page, line, MARGIN + width + gap + 8, y - 27 - index * 9, regular, 6.7));
   return y - height - 13;
 }
-
 export async function generateInternalCostingPdf(data: KBXQuotationData) {
   const pdf = await PDFDocument.create();
   pdf.setTitle(`KBX Internal Costing - ${data.quotationNumber}`);
@@ -620,7 +637,58 @@ export async function generateInternalCostingPdf(data: KBXQuotationData) {
     for (const space of data.spaces) {
       ensureRoom(58);
       y = drawGroupHeading(page, `${space.name} - ${space.projectType}`, y, bold);
-      drawInternalLines(space.lines);
+      const spaceInternalLines = space.internalLines ?? space.lines;
+      drawInternalLines(spaceInternalLines);
+
+      const totalForGroups = (groups: string[]) => spaceInternalLines
+        .filter((line) => groups.includes(line.group))
+        .reduce((sum, line) => sum + Number(line.quantity || 0) * Number(line.unitPrice || 0), 0);
+      const spaceMaterials = totalForGroups(["materials", "worktop", "glass", "glass-profile"]);
+      const spaceFabrication = totalForGroups(["hardware", "processing"]);
+      const spaceAccessories = totalForGroups(["accessory"]);
+      ensureRoom(88);
+      y -= 3;
+      y = drawTotalsRow(page, `${space.name} - materials and boards`, spaceMaterials, y, regular, bold);
+      y = drawTotalsRow(page, `${space.name} - fabrication and hardware`, spaceFabrication, y, regular, bold);
+      if (spaceAccessories > 0) y = drawTotalsRow(page, `${space.name} - individual accessories`, spaceAccessories, y, regular, bold);
+      y = drawTotalsRow(page, `${space.name} - space cost before commercial adjustments`, spaceMaterials + spaceFabrication + spaceAccessories, y, regular, bold, { strong: true });
+
+      if (space.cutList?.length) {
+        ensureRoom(42);
+        y -= 4;
+        y = drawGroupHeading(page, `${space.name} - PANEL CUTTING SCHEDULE`, y, bold);
+        const cutColumns = [
+          { x: MARGIN, width: 24, label: "NO." },
+          { x: MARGIN + 24, width: 173, label: "PANEL / COMPONENT" },
+          { x: MARGIN + 197, width: 135, label: "BOARD / THICKNESS" },
+          { x: MARGIN + 332, width: 82, label: "CUT SIZE (cm)" },
+          { x: MARGIN + 414, width: 44, label: "QTY", align: "right" as const },
+          { x: MARGIN + 458, width: CONTENT_WIDTH - 458, label: "FINISH" },
+        ];
+        const drawCutHeader = () => { y = drawTableHeader(page, y, bold, cutColumns); };
+        drawCutHeader();
+        let cutIndex = 0;
+        for (const panel of space.cutList) {
+          const rowHeight = 22;
+          if (y - rowHeight < FOOTER_LIMIT) {
+            pageNumber += 1;
+            page = createPage(pdf, regular, bold, "Internal Project Costing", pageNumber, logo);
+            y = PAGE_HEIGHT - 125;
+            y = drawGroupHeading(page, `${space.name} - PANEL CUTTING SCHEDULE (CONTINUED)`, y, bold);
+            drawCutHeader();
+          }
+          cutIndex += 1;
+          if (cutIndex % 2 === 0) page.drawRectangle({ x: MARGIN, y: y - rowHeight, width: CONTENT_WIDTH, height: rowHeight, color: LIGHT });
+          drawText(page, String(cutIndex).padStart(2, "0"), MARGIN + 5, y - 14, regular, 6.5);
+          wrapText(panel.component, regular, 6.3, 163).slice(0, 2).forEach((line, index) => drawText(page, line, MARGIN + 29, y - 10 - index * 8, regular, 6.3));
+          wrapText(`${panel.material}${panel.thickness ? ` (${panel.thickness})` : ""}`, regular, 6.2, 125).slice(0, 2).forEach((line, index) => drawText(page, line, MARGIN + 202, y - 10 - index * 8, regular, 6.2));
+          drawText(page, panel.dimensions, MARGIN + 337, y - 14, regular, 6.2);
+          drawRight(page, String(panel.quantity), MARGIN + 454, y - 14, regular, 6.5);
+          drawText(page, panel.colour || "-", MARGIN + 461, y - 14, regular, 5.8, MUTED);
+          y -= rowHeight;
+        }
+      }
+
       if (space.notes) {
         const noteHeight = 22 + Math.min(
           8,
@@ -655,7 +723,7 @@ export async function generateInternalCostingPdf(data: KBXQuotationData) {
   }
 
   const detailedCostLines = data.spaces?.length
-    ? data.spaces.flatMap((space) => space.lines)
+    ? data.spaces.flatMap((space) => space.internalLines ?? space.lines)
     : data.lines.filter((line) => !commercialGroups.includes(line.group));
   const itemSubtotal = sumLines(
     detailedCostLines.filter((line) => line.group !== "accessory")
@@ -692,7 +760,6 @@ export async function generateInternalCostingPdf(data: KBXQuotationData) {
   const bytes = await pdf.save();
   downloadPdf(bytes, `KBX-${safeFilename(data.clientName)}-${data.quotationNumber}-Internal-Costing.pdf`);
 }
-
 export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
   const pdf = await PDFDocument.create();
   pdf.setTitle(`KBX Quotation - ${data.quotationNumber}`);
@@ -757,24 +824,119 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
   };
 
   const drawCustomerGroups = (linesToDraw: KBXQuotationLine[]) => {
-    // Customer quotation contains only the consolidated main project cost,
-    // stone/worktop, and each selected accessory as its own line.
-    for (const line of linesToDraw) drawCustomerRow(line);
+    for (const group of orderedGroups(linesToDraw)) {
+      const grouped = linesToDraw.filter((line) => line.group === group.key);
+      if (!grouped.length) continue;
+      if (y < 100) {
+        pageNumber += 1;
+        page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
+        y = PAGE_HEIGHT - 125;
+        drawHeader();
+      }
+      y = drawGroupHeading(page, group.label, y, bold);
+      grouped.forEach(drawCustomerRow);
+    }
   };
 
-  drawCustomerGroups(data.lines);
+  // Customer PDFs must use the customer-facing lines supplied by the estimator.
+  // Never fall back to internalLines here: doing so exposes component costs
+  // and defeats TV-unit production-package pricing.
+  const quotationLines = data.lines;
 
-  const subtotal = data.subtotal ?? sumLines(data.lines);
-  const grandTotal = Number(data.grandTotal ?? subtotal);
+  const customerGroupOrder: Array<{ key: string; label: string }> = [
+    { key: "production", label: "PRODUCTION PACKAGE" },
+    ...GROUPS,
+    { key: "labour", label: "LABOUR AND INSTALLATION" },
+    { key: "transport", label: "TRANSPORT" },
+    { key: "service", label: "OTHER SERVICES" },
+    { key: "markup", label: "PROJECT MARKUP" },
+    { key: "discount", label: "DISCOUNT" },
+  ];
 
-  if (y - 55 < FOOTER_LIMIT) {
+  const drawAllCustomerGroups = (linesToDraw: KBXQuotationLine[]) => {
+    for (const group of customerGroupOrder) {
+      const grouped = linesToDraw.filter((line) => line.group === group.key);
+      if (!grouped.length) continue;
+      if (y < 100) {
+        pageNumber += 1;
+        page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
+        y = PAGE_HEIGHT - 125;
+        drawHeader();
+      }
+      y = drawGroupHeading(page, group.label, y, bold);
+      grouped.forEach(drawCustomerRow);
+    }
+
+    // Preserve any future/custom catalogue groups rather than silently
+    // dropping lines whose group is not in the standard estimator categories.
+    const known = new Set(customerGroupOrder.map((group) => group.key));
+    const customGroups = Array.from(new Set(
+      linesToDraw.map((line) => line.group).filter((group) => group && !known.has(group))
+    ));
+    for (const key of customGroups) {
+      const grouped = linesToDraw.filter((line) => line.group === key);
+      if (!grouped.length) continue;
+      if (y < 100) {
+        pageNumber += 1;
+        page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
+        y = PAGE_HEIGHT - 125;
+        drawHeader();
+      }
+      y = drawGroupHeading(page, key.replace(/[-_]/g, " ").toUpperCase(), y, bold);
+      grouped.forEach(drawCustomerRow);
+    }
+  };
+
+  drawAllCustomerGroups(quotationLines);
+
+  const totalFor = (group: string) => groupTotal(quotationLines, group);
+  const categoryRows: Array<[string, number]> = [
+    ["TV unit production package", totalFor("production")],
+    ["Materials and boards", totalFor("materials")],
+    ["Hardware and fittings", totalFor("hardware")],
+    ["Fabrication and processing", totalFor("processing")],
+    ["Worktops", totalFor("worktop")],
+    ["Glass", totalFor("glass")],
+    ["Glass profiles", totalFor("glass-profile")],
+    ["Accessories", totalFor("accessory")],
+    ["Labour and installation", totalFor("labour")],
+    ["Transport", totalFor("transport")],
+    ["Other services", totalFor("service")],
+    ["Project markup", totalFor("markup")],
+  ];
+  const nonZeroCategoryRows = categoryRows.filter(([, amount]) => amount !== 0);
+
+  const discountLineTotal = Math.abs(totalFor("discount"));
+  const discountTotal = discountLineTotal || Math.max(0, Number(data.discount || 0));
+  const subtotal = nonZeroCategoryRows.reduce((total, [, amount]) => total + amount, 0);
+  const grandTotal = Number(data.grandTotal ?? (subtotal - discountTotal));
+
+  const summaryRows: Array<[string, number, boolean?]> = [
+    ...nonZeroCategoryRows,
+    ...(discountTotal ? [["Discount", discountTotal, false] as [string, number, boolean?]] : []),
+  ];
+
+  const summaryHeight = summaryRows.length * 14 + 45;
+  if (y - summaryHeight < FOOTER_LIMIT) {
     pageNumber += 1;
     page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
     y = PAGE_HEIGHT - 125;
   }
   y -= 8;
-  y = drawSectionHeading(page, "Quotation total", y, bold);
-  y = drawFinalTotal(page, grandTotal, y, bold);
+  y = drawSectionHeading(page, "Quotation summary", y, bold);
+  for (const [label, amount, strong] of summaryRows) {
+    y = drawTotalsRow(
+      page,
+      label,
+      amount,
+      y,
+      regular,
+      bold,
+      { strong, negative: label === "Discount" }
+    );
+  }
+  y = drawTotalsRow(page, "Subtotal before discount", subtotal, y, regular, bold, { strong: true });
+  y = drawFinalTotal(page, grandTotal, y - 2, bold);
 
   if (y < 175) {
     pageNumber += 1;
