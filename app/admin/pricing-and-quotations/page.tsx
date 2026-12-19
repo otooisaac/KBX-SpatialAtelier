@@ -91,7 +91,10 @@ type DoorSpec = {
   width: number;
   height: number;
   quantity: number;
+  /** Retained for compatibility with older saved estimator state; door hardware now comes from the catalogue. */
   hingesPerDoor: number;
+  hingeMaterialId: string;
+  handleMaterialId: string;
   leafConstruction: "36mm" | "40mm";
   leafBackMaterialId: string;
   architraveWidth: number;
@@ -107,6 +110,9 @@ type ArchitraveSection = {
   length: number;
   quantity: number;
   thickness: number;
+  /** Optional catalogue board: when selected, architraves are included in sheet nesting and cut lists. */
+  materialId?: string;
+  /** Used only when no board type is selected. */
   unitPricePerMetre: number;
 };
 
@@ -255,14 +261,36 @@ const findByIdOrName = (
   terms: string[]
 ) => items.find((item) => item.id === id) || findItem(items, terms);
 
+const GLASS_SHEET_40_X_240_PRICE = 350;
+
 const findGlassSheet = (items: CatalogueItem[]) => {
-  const glassItems = items.filter((item) => {
-    const searchable = `${itemName(item)} ${item.category || ""} ${item.dimensions || ""}`.toLowerCase();
-    return /glass/.test(searchable) && !/profile|aluminium|aluminum|extrusion|channel/.test(searchable);
+  const stockPattern = /40\s*(?:x|×|by)\s*240|240\s*(?:x|×|by)\s*40/i;
+  const usableItems = items.filter((item) => {
+    const searchable = `${itemName(item)} ${item.category || ""} ${item.dimensions || ""} ${item.unit || ""}`.toLowerCase();
+    return !/profile|extrusion|channel|handle|aluminium|aluminum/.test(searchable);
   });
-  // The estimator's glass nesting is based on the stocked 40 × 240cm sheet.
-  // Do not silently cost a different or unknown glass format as that stock.
-  return glassItems.find((item) => /40\s*(?:x|×|by)\s*240|240\s*(?:x|×|by)\s*40/i.test(`${itemName(item)} ${item.dimensions || ""}`));
+
+  // Prefer an exact stock-size entry, even when the catalogue's category/name
+  // is abbreviated and does not explicitly contain the word "glass".
+  const exactStock = usableItems.find((item) =>
+    stockPattern.test(`${itemName(item)} ${item.dimensions || ""}`)
+  );
+  if (exactStock) return exactStock;
+
+  const glassItems = usableItems.filter((item) =>
+    /glass/.test(`${itemName(item)} ${item.category || ""} ${item.dimensions || ""}`.toLowerCase())
+  );
+  const pricedSheet = [...glassItems, ...usableItems.filter((item) => !glassItems.includes(item))]
+    .find((item) =>
+      Math.abs(itemPrice(item) - GLASS_SHEET_40_X_240_PRICE) < 0.001 &&
+      /sheet/.test((item.unit || "sheet").toLowerCase())
+    );
+  if (pricedSheet) return pricedSheet;
+
+  const singleGlassSheet = glassItems.find((item) => /sheet/.test((item.unit || "").toLowerCase()));
+  if (singleGlassSheet) return singleGlassSheet;
+  if (glassItems.length === 1) return glassItems[0];
+  return undefined;
 };
 
 const findGlassProfile = (items: CatalogueItem[]) =>
@@ -278,6 +306,35 @@ const baseType = (type: CabinetType): CabinetBaseType =>
 
 const isFloorType = (type: CabinetType) =>
   ["BC", "DC", "TC"].includes(baseType(type));
+
+/**
+ * Estimate the vertical envelope of a kitchen wall arrangement.
+ * Floor units + a 55cm working gap + WC + loft are stacked; a tall cabinet
+ * (TC) is checked as its own full-height element.
+ */
+function getKitchenWallHeightUsage(wall: Wall, cabinets: Cabinet[]) {
+  const assigned = cabinets.filter(
+    (cabinet) => cabinet.wallId === wall.id && !cabinet.isRemaining && !isIsland(cabinet.type)
+  );
+  const maxHeight = (types: string[]) => assigned
+    .filter((cabinet) => types.includes(baseType(cabinet.type)))
+    .reduce((max, cabinet) => Math.max(max, num(cabinet.height)), 0);
+
+  const floorHeight = maxHeight(["BC", "DC"]);
+  const tallHeight = maxHeight(["TC"]);
+  const upperHeight = maxHeight(["WC"]);
+  const loftHeight = maxHeight(["Loft"]);
+  const upperStack = upperHeight > 0 || loftHeight > 0
+    ? (floorHeight > 0 ? floorHeight + 55 : 0) + upperHeight + loftHeight
+    : floorHeight;
+  const used = Math.max(tallHeight, upperStack);
+
+  return {
+    used,
+    remaining: Math.max(0, wall.height - used),
+    exceeded: used > wall.height + 0.001,
+  };
+}
 
 const defaultWall = (): Wall => ({
   id: uid(),
@@ -344,12 +401,12 @@ const defaultSpace = (name = "Kitchen"): Space => {
     backMaterialId: "",
     fabricationPanels: [],
     additionalMaterials: [],
-    door: { width: 90, height: 210, quantity: 1, hingesPerDoor: 2, leafConstruction: "36mm", leafBackMaterialId: "",
+    door: { width: 90, height: 210, quantity: 1, hingesPerDoor: 3, hingeMaterialId: "", handleMaterialId: "", leafConstruction: "36mm", leafBackMaterialId: "",
       architraveWidth: 7, architraveThickness: 18, architraveUnitPrice: 0,
       slidingDoor: false, slidingSets: 0 },
     architraves: [
-      { id: uid(), faceWidth: 7, length: 210, quantity: 2, thickness: 18, unitPricePerMetre: 0 },
-      { id: uid(), faceWidth: 7, length: 90, quantity: 1, thickness: 18, unitPricePerMetre: 0 },
+      { id: uid(), faceWidth: 7, length: 210, quantity: 2, thickness: 18, materialId: "", unitPricePerMetre: 0 },
+      { id: uid(), faceWidth: 7, length: 90, quantity: 1, thickness: 18, materialId: "", unitPricePerMetre: 0 },
     ],
     wardrobeBoxes: [],
     tvComponents: [],
@@ -488,9 +545,6 @@ function boardThicknessCm(item: CatalogueItem | undefined, fallback = 1.8) {
   return fallback;
 }
 
-const packCountForHinges = (doors: number, hingesPerDoor: number) =>
-  Math.ceil(Math.max(0, doors) * Math.max(0, hingesPerDoor) / 2);
-
 const makeLine = (
   description: string,
   quantity: number,
@@ -525,87 +579,254 @@ function countSheets(
 ): { sheets: number; unplaceable: Array<{ w: number; h: number }> } {
   const sheetWidth = rawSheetWidth - trim * 2;
   const sheetHeight = rawSheetHeight - trim * 2;
-  const pieces = rectangles
-    .filter((piece) => piece.w > 0 && piece.h > 0)
-    .map((piece) => ({ w: piece.w + kerf, h: piece.h + kerf, originalW: piece.w, originalH: piece.h }))
-    .sort((a, b) => (b.w * b.h) - (a.w * a.h) || Math.max(b.w, b.h) - Math.max(a.w, a.h));
-
+  type Piece = { w: number; h: number; originalW: number; originalH: number };
   type FreeRect = { x: number; y: number; w: number; h: number };
   type Sheet = { free: FreeRect[] };
-  const sheets: Sheet[] = [];
-  const unplaceable: Array<{ w: number; h: number }> = [];
-  const fits = (piece: { w: number; h: number }, free: FreeRect) =>
-    piece.w <= free.w + 0.001 && piece.h <= free.h + 0.001;
+  type SortStrategy = "area" | "long-side" | "short-side" | "perimeter" | "width" | "height";
+  type FitStrategy = "best-area" | "best-short-side" | "best-long-side";
+  type SplitStrategy = "vertical-first" | "horizontal-first";
 
-  const splitFreeRect = (free: FreeRect, placedW: number, placedH: number): FreeRect[] => {
-    const right = free.w - placedW;
-    const top = free.h - placedH;
-    if (right > top) {
-      return [
-        ...(right > 0.1 ? [{ x: free.x + placedW, y: free.y, w: right, h: free.h }] : []),
-        ...(top > 0.1 ? [{ x: free.x, y: free.y + placedH, w: placedW, h: top }] : []),
-      ];
-    }
-    return [
-      ...(right > 0.1 ? [{ x: free.x + placedW, y: free.y, w: right, h: placedH }] : []),
-      ...(top > 0.1 ? [{ x: free.x, y: free.y + placedH, w: free.w, h: top }] : []),
-    ];
-  };
+  if (sheetWidth <= 0 || sheetHeight <= 0 || rectangles.length === 0) {
+    return { sheets: 0, unplaceable: rectangles.filter((part) => part.w > 0 && part.h > 0) };
+  }
 
-  for (const piece of pieces) {
-    const orientations = [
+  const sortStrategies: SortStrategy[] = ["area", "long-side", "short-side", "perimeter", "width", "height"];
+  const fitStrategies: FitStrategy[] = ["best-area", "best-short-side", "best-long-side"];
+  const splitStrategies: SplitStrategy[] = ["vertical-first", "horizontal-first"];
+
+  const pack = (sortStrategy: SortStrategy, fitStrategy: FitStrategy, splitStrategy: SplitStrategy) => {
+    const pieces: Piece[] = rectangles
+      .filter((piece) => piece.w > 0 && piece.h > 0)
+      .map((piece) => ({
+        // Reserve one blade kerf on each part's right/top cut edge. This is
+        // conservative for edge pieces and avoids under-counting saw waste.
+        w: piece.w + kerf,
+        h: piece.h + kerf,
+        originalW: piece.w,
+        originalH: piece.h,
+      }));
+
+    const sortKey = (piece: Piece) => {
+      if (sortStrategy === "long-side") return Math.max(piece.w, piece.h);
+      if (sortStrategy === "short-side") return Math.min(piece.w, piece.h);
+      if (sortStrategy === "perimeter") return 2 * (piece.w + piece.h);
+      if (sortStrategy === "width") return piece.w;
+      if (sortStrategy === "height") return piece.h;
+      return piece.w * piece.h;
+    };
+    pieces.sort((a, b) =>
+      sortKey(b) - sortKey(a) ||
+      Math.max(b.w, b.h) - Math.max(a.w, a.h) ||
+      Math.min(b.w, b.h) - Math.min(a.w, a.h)
+    );
+
+    const sheets: Sheet[] = [];
+    const unplaceable: Array<{ w: number; h: number }> = [];
+    const orientationsFor = (piece: Piece) => [
       { w: piece.w, h: piece.h },
       { w: piece.h, h: piece.w },
     ].filter((orientation, index, all) =>
-      all.findIndex((candidate) => candidate.w === orientation.w && candidate.h === orientation.h) === index
+      all.findIndex((candidate) =>
+        Math.abs(candidate.w - orientation.w) < 0.001 &&
+        Math.abs(candidate.h - orientation.h) < 0.001
+      ) === index
     );
 
-    if (!orientations.some((orientation) => orientation.w <= sheetWidth && orientation.h <= sheetHeight)) {
-      unplaceable.push({ w: piece.originalW, h: piece.originalH });
-      continue;
-    }
+    const placementScore = (free: FreeRect, placed: { w: number; h: number }) => {
+      const dw = Math.max(0, free.w - placed.w);
+      const dh = Math.max(0, free.h - placed.h);
+      const area = dw * dh;
+      const short = Math.min(dw, dh);
+      const long = Math.max(dw, dh);
+      if (fitStrategy === "best-area") return [area, short, long];
+      if (fitStrategy === "best-long-side") return [long, short, area];
+      return [short, long, area];
+    };
 
-    let best: { sheetIndex: number; freeIndex: number; orientation: { w: number; h: number }; short: number; long: number } | null = null;
-    for (let sheetIndex = 0; sheetIndex < sheets.length; sheetIndex++) {
-      const sheet = sheets[sheetIndex];
-      for (let freeIndex = 0; freeIndex < sheet.free.length; freeIndex++) {
-        const free = sheet.free[freeIndex];
-        for (const orientation of orientations) {
-          if (!fits(orientation, free)) continue;
-          const dw = free.w - orientation.w;
-          const dh = free.h - orientation.h;
-          const short = Math.min(dw, dh);
-          const long = Math.max(dw, dh);
-          if (!best || short < best.short || (short === best.short && long < best.long)) {
-            best = { sheetIndex, freeIndex, orientation, short, long };
+    const compareScores = (a: number[], b: number[]) => {
+      for (let index = 0; index < Math.max(a.length, b.length); index++) {
+        const delta = (a[index] ?? 0) - (b[index] ?? 0);
+        if (Math.abs(delta) > 0.001) return delta;
+      }
+      return 0;
+    };
+
+    const pruneFreeRects = (freeRects: FreeRect[]) => {
+      const clean = freeRects.filter((rect) => rect.w > 0.1 && rect.h > 0.1);
+      return clean.filter((rect, index) => !clean.some((other, otherIndex) => {
+        if (index === otherIndex) return false;
+        const contained =
+          other.x <= rect.x + 0.001 &&
+          other.y <= rect.y + 0.001 &&
+          other.x + other.w >= rect.x + rect.w - 0.001 &&
+          other.y + other.h >= rect.y + rect.h - 0.001;
+        return contained && (
+          other.w > rect.w + 0.001 ||
+          other.h > rect.h + 0.001 ||
+          other.x < rect.x - 0.001 ||
+          other.y < rect.y - 0.001
+        );
+      }));
+    };
+
+    const splitFreeRect = (free: FreeRect, placed: { w: number; h: number }) => {
+      const right = free.w - placed.w;
+      const top = free.h - placed.h;
+      if (splitStrategy === "vertical-first") {
+        return pruneFreeRects([
+          ...(right > 0.1 ? [{ x: free.x + placed.w, y: free.y, w: right, h: free.h }] : []),
+          ...(top > 0.1 ? [{ x: free.x, y: free.y + placed.h, w: placed.w, h: top }] : []),
+        ]);
+      }
+      return pruneFreeRects([
+        ...(right > 0.1 ? [{ x: free.x + placed.w, y: free.y, w: right, h: placed.h }] : []),
+        ...(top > 0.1 ? [{ x: free.x, y: free.y + placed.h, w: free.w, h: top }] : []),
+      ]);
+    };
+
+    for (const piece of pieces) {
+      const orientations = orientationsFor(piece).filter((orientation) =>
+        orientation.w <= sheetWidth + 0.001 && orientation.h <= sheetHeight + 0.001
+      );
+      if (!orientations.length) {
+        unplaceable.push({ w: piece.originalW, h: piece.originalH });
+        continue;
+      }
+
+      let best: {
+        sheetIndex: number;
+        freeIndex: number;
+        orientation: { w: number; h: number };
+        score: number[];
+      } | null = null;
+
+      for (let sheetIndex = 0; sheetIndex < sheets.length; sheetIndex++) {
+        for (let freeIndex = 0; freeIndex < sheets[sheetIndex].free.length; freeIndex++) {
+          const free = sheets[sheetIndex].free[freeIndex];
+          for (const orientation of orientations) {
+            if (orientation.w > free.w + 0.001 || orientation.h > free.h + 0.001) continue;
+            const score = placementScore(free, orientation);
+            if (!best || compareScores(score, best.score) < 0) {
+              best = { sheetIndex, freeIndex, orientation, score };
+            }
           }
         }
       }
-    }
 
-    if (best) {
+      if (!best) {
+        const newSheet: Sheet = { free: [{ x: 0, y: 0, w: sheetWidth, h: sheetHeight }] };
+        sheets.push(newSheet);
+        const free = newSheet.free[0];
+        let first: { orientation: { w: number; h: number }; score: number[] } | null = null;
+        for (const orientation of orientations) {
+          const score = placementScore(free, orientation);
+          if (!first || compareScores(score, first.score) < 0) first = { orientation, score };
+        }
+        best = {
+          sheetIndex: sheets.length - 1,
+          freeIndex: 0,
+          orientation: first!.orientation,
+          score: first!.score,
+        };
+      }
+
       const sheet = sheets[best.sheetIndex];
       const free = sheet.free.splice(best.freeIndex, 1)[0];
-      sheet.free.push(...splitFreeRect(free, best.orientation.w, best.orientation.h));
-      continue;
+      sheet.free.push(...splitFreeRect(free, best.orientation));
     }
 
-    const newSheetOrientations = orientations
-      .filter((candidate) => candidate.w <= sheetWidth && candidate.h <= sheetHeight)
-      .sort((a, b) => {
-        const aShort = Math.min(sheetWidth - a.w, sheetHeight - a.h);
-        const bShort = Math.min(sheetWidth - b.w, sheetHeight - b.h);
-        const aLong = Math.max(sheetWidth - a.w, sheetHeight - a.h);
-        const bLong = Math.max(sheetWidth - b.w, sheetHeight - b.h);
-        return aShort - bShort || aLong - bLong;
-      });
-    const orientation = newSheetOrientations[0];
-    const newSheet: Sheet = { free: [] };
-    newSheet.free.push(...splitFreeRect({ x: 0, y: 0, w: sheetWidth, h: sheetHeight }, orientation.w, orientation.h));
-    sheets.push(newSheet);
+    const fragmentation = sheets.reduce((sum, sheet) => sum + sheet.free.length, 0);
+    return { sheets: sheets.length, unplaceable, fragmentation };
+  };
+
+  const candidates = sortStrategies.flatMap((sortStrategy) =>
+    fitStrategies.flatMap((fitStrategy) =>
+      splitStrategies.map((splitStrategy) => pack(sortStrategy, fitStrategy, splitStrategy))
+    )
+  );
+  candidates.sort((a, b) =>
+    a.unplaceable.length - b.unplaceable.length ||
+    a.sheets - b.sheets ||
+    a.fragmentation - b.fragmentation
+  );
+  const best = candidates[0];
+  return best
+    ? { sheets: best.sheets, unplaceable: best.unplaceable }
+    : { sheets: 0, unplaceable: [] };
+}
+
+type SpaceCapacityMetric = { label: string; used: number; total: number; unit: string };
+
+function getSpaceCapacityMetrics(space: Space, wall: Wall): SpaceCapacityMetric[] {
+  const oneDecimal = (value: number) => Math.max(0, num(value));
+
+  if (space.projectType === "Kitchen") {
+    const assigned = space.cabinets
+      .filter((cabinet) => cabinet.wallId === wall.id && !isIsland(cabinet.type) && !cabinet.isRemaining)
+      .map((cabinet) => ({
+        ...cabinet,
+        width: effectiveCabinetWidth(space, cabinet),
+        quantity: effectiveCabinetQuantity(space, cabinet),
+      }));
+    const runFor = (types: CabinetBaseType[]) => assigned
+      .filter((cabinet) => types.includes(baseType(cabinet.type)))
+      .reduce((sum, cabinet) => sum + cabinet.width * cabinet.quantity, 0);
+    const tallRun = runFor(["TC"]);
+    const height = getKitchenWallHeightUsage(wall, space.cabinets);
+    return [
+      { label: "Floor cabinet run", used: runFor(["BC", "DC"]), total: wall.length, unit: "cm" },
+      { label: "Tall cabinet run", used: tallRun, total: wall.length, unit: "cm" },
+      { label: "Wall cabinet run (WC)", used: runFor(["WC"]), total: Math.max(0, wall.length - tallRun), unit: "cm" },
+      { label: "Loft cabinet run", used: runFor(["Loft"]), total: Math.max(0, wall.length - tallRun), unit: "cm" },
+      { label: "Vertical cabinet arrangement", used: height.used, total: wall.height, unit: "cm" },
+    ];
   }
 
-  return { sheets: sheets.length, unplaceable };
+  if (space.projectType === "Wardrobe") {
+    const boxes = space.wardrobeBoxes.filter((box) => box.wallId === wall.id);
+    const width = boxes.reduce((sum, box) => sum + oneDecimal(box.width) * Math.max(1, Math.floor(num(box.quantity, 1))), 0);
+    const height = boxes.reduce((max, box) => Math.max(max, oneDecimal(box.height) + (box.loftEnabled ? oneDecimal(box.loftHeight) : 0)), 0);
+    return [
+      { label: "Wardrobe width", used: width, total: wall.length, unit: "cm" },
+      { label: "Wardrobe + loft height", used: height, total: wall.height, unit: "cm" },
+    ];
+  }
+
+  if (space.projectType === "TV Unit") {
+    const components = space.tvComponents.filter((component) => component.wallId === wall.id);
+    const primaryRun = components
+      .filter((component) => ["Tall unit", "TV console"].includes(component.kind))
+      .reduce((sum, component) => sum + oneDecimal(component.width) * Math.max(1, Math.floor(num(component.quantity, 1))), 0);
+    const widestOverlay = components
+      .filter((component) => !["Tall unit", "TV console"].includes(component.kind))
+      .reduce((max, component) => Math.max(max, oneDecimal(component.width)), 0);
+    const tallestComponent = components.reduce((max, component) => Math.max(max, oneDecimal(component.height)), 0);
+    return [
+      { label: "Tall unit + TV console run", used: primaryRun, total: wall.length, unit: "cm" },
+      { label: "Widest separate shelf / backdrop / panel", used: widestOverlay, total: wall.length, unit: "cm" },
+      { label: "Maximum component height", used: tallestComponent, total: wall.height, unit: "cm" },
+    ];
+  }
+
+  if (space.projectType === "Bed" && space.walls[0]?.id === wall.id) {
+    const bed = space.bed;
+    const installedWidth = Math.max(bed.width, bed.wallCladding ? bed.wallCladdingWidth : 0);
+    const installedHeight = Math.max(bed.frameHeight, bed.headboardHeight, bed.wallCladding ? bed.wallCladdingHeight : 0);
+    return [
+      { label: "Bed / wall-cladding width", used: installedWidth, total: wall.length, unit: "cm" },
+      { label: "Frame / headboard / cladding height", used: installedHeight, total: wall.height, unit: "cm" },
+    ];
+  }
+
+  if (space.projectType === "Door" && space.walls[0]?.id === wall.id) {
+    const totalDoorWidth = oneDecimal(space.door.width) * Math.max(1, Math.floor(num(space.door.quantity, 1)));
+    return [
+      { label: "Total door leaf run", used: totalDoorWidth, total: wall.length, unit: "cm" },
+      { label: "Door leaf height", used: oneDecimal(space.door.height), total: wall.height, unit: "cm" },
+    ];
+  }
+
+  return [];
 }
 
 function generatedProjectPanels(space: Space, catalogue: CatalogueItem[]): FabricationPanel[] {
@@ -740,6 +961,15 @@ function generatedProjectPanels(space: Space, catalogue: CatalogueItem[]): Fabri
     });
   }
 
+  if (space.projectType === "Door") {
+    (space.architraves || []).forEach((section, index) => {
+      if (section.materialId) {
+        // Each architrave is treated as a cut rectangle from its selected board stock.
+        add(`Architrave section ${index + 1}`, section.materialId, section.length, section.faceWidth, section.quantity);
+      }
+    });
+  }
+
   if (space.projectType === "Bed") {
     const b = space.bed;
     const mat = space.carcassMaterialId;
@@ -773,6 +1003,30 @@ function calculateFabricationSpace(
 ): SpaceCalculation {
   const lines: CostLine[] = [];
   const warnings: string[] = [];
+  // Check each space's installed envelope against its site wall before costing.
+  if (space.projectType === "Door") {
+    const wall = space.walls[0];
+    const door = space.door;
+    if (wall && door) {
+      const totalDoorRun = Math.max(0, num(door.width)) * Math.max(1, Math.floor(num(door.quantity, 1)));
+      if (totalDoorRun > wall.length + 0.001) warnings.push(`${wall.name}: ${totalDoorRun.toFixed(1)}cm total door leaf run (${door.quantity} × ${door.width}cm) exceeds the ${wall.length}cm site opening / wall allowance.`);
+      if (door.height > wall.height + 0.001) warnings.push(`${wall.name}: door leaf height ${door.height}cm exceeds the ${wall.height}cm wall height.`);
+    }
+  }
+  if (space.projectType === "Bed") {
+    const wall = space.walls[0];
+    const bed = space.bed;
+    if (wall && bed) {
+      const bedInstalledWidth = Math.max(bed.width, bed.wallCladding ? bed.wallCladdingWidth : 0);
+      if (bedInstalledWidth > wall.length + 0.001) warnings.push(`${wall.name}: bed / wall-cladding width ${bedInstalledWidth}cm exceeds the ${wall.length}cm wall width.`);
+      if (bed.headboardHeight > wall.height + 0.001) warnings.push(`${wall.name}: headboard height ${bed.headboardHeight}cm exceeds the ${wall.height}cm wall height.`);
+      if (bed.frameHeight > wall.height + 0.001) warnings.push(`${wall.name}: bed frame height ${bed.frameHeight}cm exceeds the ${wall.height}cm wall height.`);
+      if (bed.wallCladding && bed.wallCladdingWidth > wall.length + 0.001) warnings.push(`${wall.name}: bed wall cladding width ${bed.wallCladdingWidth}cm exceeds the ${wall.length}cm wall width.`);
+      if (bed.wallCladding && bed.wallCladdingHeight > wall.height + 0.001) warnings.push(`${wall.name}: bed wall cladding height ${bed.wallCladdingHeight}cm exceeds the ${wall.height}cm wall height.`);
+    }
+  }
+  // Retain the old parameter for compatibility; screw allowances are now automatic.
+  void includeScrews;
   const boardGroups = new Map<string, { item: CatalogueItem; panels: Array<{ w: number; h: number }>; label: string }>();
   const cutList: FabricationPanel[] = [];
   const glassPanels: Array<{ w: number; h: number }> = [];
@@ -803,7 +1057,7 @@ function calculateFabricationSpace(
   if (space.projectType === "Door") {
     const door = space.door;
     const count = Math.max(0, Math.floor(num(door?.quantity, 1)));
-    const leafMaterial = catalogue.find(item => item.id === space.doorMaterialId) || findItem(catalogue, ["18mm"]);
+    const leafMaterial = catalogue.find(item => item.id === (space.doorMaterialId || space.carcassMaterialId));
     const backMaterial = catalogue.find(item => item.id === door?.leafBackMaterialId);
     const leafWidth = num(door?.width, 90);
     const leafHeight = num(door?.height, 210);
@@ -820,8 +1074,34 @@ function calculateFabricationSpace(
       }
     }
 
-    physicalHinges += count * Math.max(0, Math.floor(num(door?.hingesPerDoor, 2)));
-    pushDoorMechanisms += count;
+    const selectedDoorHinge = catalogue.find(item => item.id === door?.hingeMaterialId);
+    const selectedDoorHandle = catalogue.find(item => item.id === door?.handleMaterialId);
+    if (count > 0 && selectedDoorHinge) {
+      const hingeUnit = (selectedDoorHinge.unit || "piece(s)").toLowerCase();
+      const hingeText = `${itemName(selectedDoorHinge)} ${hingeUnit}`.toLowerCase();
+      const hingePackMatch = hingeText.match(/(?:pack|set|kit)\s*(?:of\s*)?(\d+)/);
+      const hingesPerLeaf = 3;
+      let hingeQuantity = count * hingesPerLeaf;
+      let hingePurchaseUnit = selectedDoorHinge.unit || "piece(s)";
+      if (/pair/.test(hingeUnit)) {
+        hingeQuantity = Math.ceil((count * hingesPerLeaf) / 2);
+      } else if (hingePackMatch) {
+        const packSize = Math.max(1, Number(hingePackMatch[1]));
+        hingeQuantity = Math.ceil((count * hingesPerLeaf) / packSize);
+      } else if (/\b(set|pack|kit)\b/.test(hingeUnit)) {
+        // A catalogue-defined complete hinge set/pack is charged once per leaf.
+        hingeQuantity = count;
+      }
+      lines.push(makeLine(`Door hinges – ${itemName(selectedDoorHinge)} (${hingesPerLeaf} hinges per leaf)`, hingeQuantity, hingePurchaseUnit, itemPrice(selectedDoorHinge), "hardware", `Selected catalogue item; ${count} door leaf/leaves require ${count * hingesPerLeaf} individual hinges.`));
+    } else if (count > 0) {
+      warnings.push("Door hardware: select the correct door hinge type from the catalogue.");
+    }
+    if (count > 0 && selectedDoorHandle) {
+      const handleUnit = selectedDoorHandle.unit || "piece(s)";
+      lines.push(makeLine(`Door handles – ${itemName(selectedDoorHandle)}`, count, handleUnit, itemPrice(selectedDoorHandle), "hardware", `One selected handle/handle set per door leaf (${count} leaf/leaves).`));
+    } else if (count > 0) {
+      warnings.push("Door hardware: select a door handle or handle set from the catalogue.");
+    }
     if (door?.slidingDoor && num(door.slidingSets) > 0) {
       lines.push(makeLine("Sliding door mechanism set", num(door.slidingSets), "set(s)", 1500, "hardware"));
     }
@@ -831,12 +1111,16 @@ function calculateFabricationSpace(
       architraves.forEach((item, index) => {
         const runMetres = Math.max(0, num(item.length)) * Math.max(0, num(item.quantity)) / 100;
         if (runMetres <= 0) return;
-        if (num(item.unitPricePerMetre) > 0) {
+        if (item.materialId) {
+          // Selected stock board is priced from the nested sheet quantity below.
+          const selectedBoard = catalogue.find(material => material.id === item.materialId);
+          if (!selectedBoard) warnings.push(`Architrave section ${index + 1}: selected board is no longer in the catalogue.`);
+        } else if (num(item.unitPricePerMetre) > 0) {
           lines.push(makeLine(
             `Architrave section ${index + 1} (${num(item.faceWidth)}cm face × ${num(item.thickness)}mm thick; ${num(item.length)}cm length)`,
             Number(runMetres.toFixed(2)), "linear metre(s)", num(item.unitPricePerMetre), "materials"
           ));
-        } else warnings.push(`Architrave section ${index + 1}: enter a price per linear metre.`);
+        } else warnings.push(`Architrave section ${index + 1}: select a stock board for sheet take-off or enter a price per linear metre.`);
       });
     } else {
       warnings.push("Architraves: add each length, face width, quantity and price in the Architrave schedule.");
@@ -972,8 +1256,11 @@ function calculateFabricationSpace(
         lines.push(makeLine(`${component.name || "TV unit"} LED light strip (3m)`, units, "unit(s)", 80, "accessory", `${component.ledLength} linear metres per component.`));
       }
       const wall = space.walls.find(item => item.id === component.wallId);
-      if (wall && component.height > wall.height && ["Tall unit", "TV console"].includes(component.kind)) {
-        warnings.push(`${wall.name}: ${component.name} height ${component.height}cm exceeds wall height ${wall.height}cm.`);
+      if (wall && component.width > wall.length + 0.001) {
+        warnings.push(`${wall.name}: ${component.name || component.kind} width ${component.width}cm exceeds the ${wall.length}cm wall width.`);
+      }
+      if (wall && component.height > wall.height + 0.001) {
+        warnings.push(`${wall.name}: ${component.name || component.kind} height ${component.height}cm exceeds the ${wall.height}cm wall height.`);
       }
     }
     if (tvDrawerCount > 0) lines.push(makeLine("TV unit drawer count", tvDrawerCount, "drawer(s)", 0, "processing"));
@@ -988,11 +1275,8 @@ function calculateFabricationSpace(
     const slats = Math.max(0, Math.floor((b.length + Math.max(0, b.slatSpacing)) / Math.max(0.1, b.slatWidth + Math.max(0, b.slatSpacing)))) * (b.centreRail ? 2 : 1);
     if (slats > 0) lines.push(makeLine("Bed support slats", slats, "piece(s)", 0, "processing", `${b.slatWidth}cm wide × ${b.slatThickness}mm thick; ${b.slatSpacing}cm clear spacing.`));
     if (!space.carcassMaterialId) warnings.push("Bed frame: select a suitable board or timber material in Default materials.");
-    if (b.frameFastenerQuantity > 0) {
-      const fastener = catalogue.find(item => item.id === b.frameFastenerMaterialId);
-      if (fastener) lines.push(makeLine(`Bed frame fasteners / brackets – ${itemName(fastener)}`, b.frameFastenerQuantity, fastener.unit || "piece(s)", itemPrice(fastener), "hardware"));
-      else warnings.push("Bed frame fasteners / brackets: select a catalogue item or add the correct fastener under Additional materials.");
-    }
+    // Historical KBX production-hardware entry: GH₵400 per set, four sets per bed.
+    lines.push(makeLine("Metal bed rail fasteners (four sets per bed)", 4, "set(s)", 400, "hardware", "Recovered KBX price: GH₵400 per set; four complete sets are allowed for one bed."));
     if (b.centreRail) lines.push(makeLine("Bed centre support legs", Math.max(1, b.supportLegs), "piece(s)", 0, "hardware", "Centre longitudinal rail selected; add leg price under Additional materials when required."));
     if (b.bedsideDrawers > 0) lines.push(makeLine("Bedside drawer rail pairs", b.bedsideDrawers, "pair(s)", 230, "hardware"));
     if (b.slatSpacing > 9) warnings.push("Bed slat gap exceeds 9cm. Check the mattress manufacturer's maximum permitted slat spacing before fabrication.");
@@ -1025,8 +1309,15 @@ function calculateFabricationSpace(
     const glassNesting = countSheets(glassPanels, 40, 240, 0, 0);
     if (glassNesting.unplaceable.length) warnings.push(`${glassNesting.unplaceable.length} glass door panel(s) exceed the 40 × 240cm glass stock size. Check the glass supplier's stock format or revise the door dimensions.`);
     if (glassNesting.sheets > 0) {
-      if (glass) lines.push(makeLine("Glass door panels (40 × 240cm stock)", glassNesting.sheets, "sheet(s)", itemPrice(glass), space.projectType === "TV Unit" ? "accessory" : "glass", "Panels nested by actual cut size, not area-only estimation."));
-      else warnings.push("Glass doors selected: add the 40 × 240cm glass sheet and price to the catalogue.");
+      const glassSheetPrice = glass ? itemPrice(glass) : GLASS_SHEET_40_X_240_PRICE;
+      lines.push(makeLine(
+        "Glass door panels (40 × 240cm stock)",
+        glassNesting.sheets,
+        "sheet(s)",
+        glassSheetPrice,
+        space.projectType === "TV Unit" ? "accessory" : "glass",
+        glass ? "Actual 40 × 240cm catalogue sheet matched; quantity calculated by panel nesting." : "KBX confirmed standard stock price GH₵350 per 40 × 240cm sheet; catalogue name was not matched, so this confirmed rate is used."
+      ));
     }
     const profile = findGlassProfile(catalogue);
     const profileLengths = Math.ceil(glassProfileMetres / 3);
@@ -1060,9 +1351,7 @@ function calculateFabricationSpace(
     if (drawerRailCounts[key] > 0) lines.push(makeLine(railPrices[key].label, drawerRailCounts[key], "pair(s)", railPrices[key].price, "hardware"));
   });
 
-  if (includeScrews) {
-    lines.push(makeLine("Project screw allowance", 1, "project pack", 200, "hardware", "One default screw allowance is included for this project space; adjust under Additional materials for a special fixing specification."));
-  }
+  lines.push(makeLine("Project screw allowance", 1, "project pack", 200, "hardware", "One automatic GH₵200 screw allowance per project space."));
 
   for (const extra of space.additionalMaterials || []) {
     const quantity = Math.max(0, num(extra.quantity));
@@ -1363,15 +1652,9 @@ function calculateSpace(
         `${wall.name}: Loft cabinets occupy ${loftRun.toFixed(1)}cm, exceeding the ${upperAvailable.toFixed(1)}cm loft run available after TC.`
       );
     }
-    wallCabinets.filter(cabinet => baseType(cabinet.type) === "TC").forEach(cabinet => {
-      if (cabinet.height > wall.height + 0.001) layoutWarnings.push(`${wall.name}: ${cabinet.name} height ${cabinet.height}cm exceeds the ${wall.height}cm wall height.`);
-    });
-    const wcHeight = wallCabinets.filter(cabinet => baseType(cabinet.type) === "WC").reduce((max, cabinet) => Math.max(max, cabinet.height), 0);
-    const loftHeight = wallCabinets.filter(cabinet => baseType(cabinet.type) === "Loft").reduce((max, cabinet) => Math.max(max, cabinet.height), 0);
-    const floorHeight = wallCabinets.filter(cabinet => ["BC", "DC"].includes(baseType(cabinet.type))).reduce((max, cabinet) => Math.max(max, cabinet.height), 0);
-    if (loftHeight > 0) {
-      const verticalStack = (wcHeight > 0 ? floorHeight + (floorHeight > 0 ? 55 : 0) + wcHeight : 0) + loftHeight;
-      if (verticalStack > wall.height + 0.001) layoutWarnings.push(`${wall.name}: kitchen upper + loft height is ${verticalStack.toFixed(1)}cm, exceeding the ${wall.height}cm wall height. Reduce the loft or upper cabinet height.`);
+    const wallHeightUsage = getKitchenWallHeightUsage(wall, wallCabinets);
+    if (wallHeightUsage.exceeded) {
+      layoutWarnings.push(`${wall.name}: kitchen cabinet arrangement uses ${wallHeightUsage.used.toFixed(1)}cm vertically, exceeding the ${wall.height}cm wall height. Reduce the TC, upper cabinet or loft height.`);
     }
   }
 
@@ -1584,10 +1867,16 @@ function calculateSpace(
     const glass = findGlassSheet(catalogue);
     const glassNesting = countSheets(glassPanels, 40, 240, 0, 0);
     if (glassNesting.unplaceable.length > 0) layoutWarnings.push(`${glassNesting.unplaceable.length} glass door panel(s) exceed the 40 × 240cm stock size. Confirm an alternate glass stock format.`);
-    if (glass && glassNesting.sheets > 0) {
-      lines.push(makeLine("Glass door panels (40 × 240cm stock)", glassNesting.sheets, "sheet(s)", itemPrice(glass), "glass", "Counted by actual panel nesting on 40 × 240cm sheets."));
-    } else if (!glass) {
-      layoutWarnings.push("Glass doors selected: add a 40 × 240cm glass sheet and price to the catalogue.");
+    if (glassNesting.sheets > 0) {
+      const glassSheetPrice = glass ? itemPrice(glass) : GLASS_SHEET_40_X_240_PRICE;
+      lines.push(makeLine(
+        "Glass door panels (40 × 240cm stock)",
+        glassNesting.sheets,
+        "sheet(s)",
+        glassSheetPrice,
+        "glass",
+        glass ? "Actual 40 × 240cm catalogue sheet matched; quantity calculated by panel nesting." : "KBX confirmed standard stock price GH₵350 per 40 × 240cm sheet; catalogue name was not matched, so this confirmed rate is used."
+      ));
     }
     const profile = findGlassProfile(catalogue);
     const profileLengths = Math.ceil(glassProfileMetres / 3);
@@ -1618,11 +1907,9 @@ function calculateSpace(
     );
   }
 
-  if (settings.includeScrews) {
-    lines.push(
-      makeLine("Project screw allowance", 1, "project pack", 200, "hardware", "One standard screw allowance per project space.")
-    );
-  }
+  lines.push(
+    makeLine("Project screw allowance", 1, "project pack", 200, "hardware", "One automatic GH₵200 screw allowance per kitchen space.")
+  );
 
   if (
     space.projectType === "Kitchen" &&
@@ -1831,6 +2118,17 @@ export default function PricingAndQuotationsPage() {
 
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [pdfDownload, setPdfDownload] = useState<{
+    url: string;
+    filename: string;
+    label: string;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pdfDownload?.url) URL.revokeObjectURL(pdfDownload.url);
+    };
+  }, [pdfDownload?.url]);
 
   const activeSpace =
     spaces.find((space) => space.id === activeSpaceId) || spaces[0];
@@ -1918,7 +2216,7 @@ export default function PricingAndQuotationsPage() {
 
   const calculations = useMemo(
     () =>
-      spaces.map((space, index) =>
+      spaces.map((space) =>
         calculateSpace(space, catalogue, {
           includeStone,
           ledStrip,
@@ -2231,7 +2529,7 @@ export default function PricingAndQuotationsPage() {
     if (!activeSpace) return;
     updateSpace(activeSpace.id, (space) => ({
       ...space,
-      architraves: [...(space.architraves || []), { id: uid(), faceWidth: 7, length: 210, quantity: 1, thickness: 18, unitPricePerMetre: 0 }],
+      architraves: [...(space.architraves || []), { id: uid(), faceWidth: 7, length: 210, quantity: 1, thickness: 18, materialId: "", unitPricePerMetre: 0 }],
     }));
   };
 
@@ -2274,6 +2572,14 @@ export default function PricingAndQuotationsPage() {
   );
   const doorBackingItems = blackFourMmBackItems.length ? blackFourMmBackItems : fourMmBackItems;
 
+  const doorHingeItems = catalogue.filter((item) => {
+    const searchable = `${itemName(item)} ${item.category || ""} ${item.unit || ""}`.toLowerCase();
+    return /hinge/.test(searchable) && !/cabinet|cupboard|wardrobe|kitchen|drawer/.test(searchable);
+  });
+  const doorHandleItems = catalogue.filter((item) => {
+    const searchable = `${itemName(item)} ${item.category || ""} ${item.unit || ""}`.toLowerCase();
+    return /handle/.test(searchable) && !/cabinet|cupboard|wardrobe|kitchen|profile|aluminium|aluminum/.test(searchable);
+  });
   const accessoryItems = catalogue.filter((item) => {
     const category = (item.category || "").toLowerCase();
     const name = itemName(item).toLowerCase();
@@ -2308,10 +2614,6 @@ export default function PricingAndQuotationsPage() {
       discount,
     }
   );
-
-  const stoneWorktopTotal = detailedCustomerLines
-    .filter((line) => line.group === "worktop")
-    .reduce((total, line) => total + line.quantity * line.unitPrice, 0);
 
   const selectedAccessoryLines = detailedCustomerLines.filter(
     (line) => line.group === "accessory"
@@ -2362,7 +2664,7 @@ export default function PricingAndQuotationsPage() {
         const spaceNotes = [
           calculation.space.notes,
           calculation.space.projectType === "Kitchen" ? `Wall specifications: ${wallDescription}` : "",
-          calculation.space.projectType === "Door" ? `Door specifications: ${calculation.space.door?.quantity || 1} door(s), ${calculation.space.door?.width || 90}W × ${calculation.space.door?.height || 210}H cm; ${calculation.space.door?.leafConstruction === "40mm" ? "two bonded 18mm boards plus one selected black 4mm layer (40mm total)" : "two bonded 18mm boards (36mm total)"}; ${calculation.space.door?.hingesPerDoor ?? 2} hinges per door; architraves: ${(calculation.space.architraves || []).map(a => `${a.length}cm × ${a.faceWidth}cm face × ${a.thickness}mm thick, Qty ${a.quantity}`).join("; ")}${calculation.space.door?.slidingDoor ? `; ${calculation.space.door?.slidingSets || 0} sliding mechanism set(s)` : ""}` : "",
+          calculation.space.projectType === "Door" ? `Door specifications: ${calculation.space.door?.quantity || 1} door(s), ${calculation.space.door?.width || 90}W × ${calculation.space.door?.height || 210}H cm; ${calculation.space.door?.leafConstruction === "40mm" ? "two bonded 18mm boards plus one selected black 4mm layer (40mm total)" : "two bonded 18mm boards (36mm total)"}; selected hinge: ${catalogue.find(item => item.id === calculation.space.door?.hingeMaterialId) ? itemName(catalogue.find(item => item.id === calculation.space.door?.hingeMaterialId)!) : "not selected"}; selected handle: ${catalogue.find(item => item.id === calculation.space.door?.handleMaterialId) ? itemName(catalogue.find(item => item.id === calculation.space.door?.handleMaterialId)!) : "not selected"}; architraves: ${(calculation.space.architraves || []).map(a => `${a.length}cm × ${a.faceWidth}cm face × ${a.thickness}mm thick, Qty ${a.quantity}`).join("; ")}${calculation.space.door?.slidingDoor ? `; ${calculation.space.door?.slidingSets || 0} sliding mechanism set(s)` : ""}` : "",
           calculation.space.projectType === "Wardrobe" ? `Wardrobe boxes: ${(calculation.space.wardrobeBoxes||[]).map((b,i)=>`Box ${i+1} on ${calculation.space.walls.find(w=>w.id===b.wallId)?.name||"Wall"}: Qty ${b.quantity}, ${b.width}W × ${b.height}H × ${b.depth}D cm; ${b.doors} wooden doors, ${b.glassDoors} glass doors, ${b.shelves} shelves, ${b.hangerRails} hanger rails${b.drawerCaseEnabled?`; separate drawer case ${b.drawerCaseHeight}cm high with ${b.drawerCaseDrawers} drawers (${b.drawerRail} rails)`:""}${b.loftEnabled?`, dynamic ${b.loftHeight}cm loft with ${b.loftDoors} wooden and ${b.loftGlassDoors} glass doors`:""}`).join("; ")}` : "",
           calculation.space.projectType === "TV Unit" ? `TV components: ${(calculation.space.tvComponents||[]).map(c=>`${c.name} (${c.kind}) on ${calculation.space.walls.find(w=>w.id===c.wallId)?.name||"Wall"}: ${c.width}W × ${c.height}H × ${c.depth}D cm`).join("; ")}` : "",
           calculation.space.projectType === "Bed" ? `Bed: ${calculation.space.bed.width}W × ${calculation.space.bed.length}L cm; frame ${calculation.space.bed.frameThickness}mm; slats ${calculation.space.bed.slatThickness}mm; headboard ${calculation.space.bed.headboardThickness}mm; frame height ${calculation.space.bed.frameHeight}cm; headboard ${calculation.space.bed.headboardHeight}cm; centre rail ${calculation.space.bed.centreRail?"included":"not included"}` : "",
@@ -2474,23 +2776,40 @@ export default function PricingAndQuotationsPage() {
 
     try {
       const data = quotationData();
+      const result = type === "customer"
+        ? await generateCustomerQuotationPdf(data)
+        : await generateInternalCostingPdf(data);
 
-      if (type === "customer") {
-        await generateCustomerQuotationPdf(data);
-      } else {
-        await generateInternalCostingPdf(data);
+      if (!result.bytes || result.bytes.byteLength === 0) {
+        throw new Error("The PDF generator returned an empty document.");
       }
+
+      // Keep the generated file URL in the page and expose a real download
+      // link. This avoids browsers silently blocking a scripted download
+      // initiated after asynchronous PDF generation.
+      const safeBytes = new Uint8Array(result.bytes.byteLength);
+      safeBytes.set(result.bytes);
+      const blob = new Blob([safeBytes.buffer as ArrayBuffer], {
+        type: "application/pdf",
+      });
+      const url = URL.createObjectURL(blob);
+      setPdfDownload({
+        url,
+        filename: result.filename,
+        label: type === "customer" ? "Customer quotation" : "Internal costing",
+      });
 
       setMessage(
         type === "customer"
-          ? "Customer quotation PDF generated."
-          : "Internal costing PDF generated."
+          ? "Customer quotation PDF generated. Use the download link below to save it."
+          : "Internal costing PDF generated. Use the download link below to save it."
       );
     } catch (error) {
+      console.error(`KBX ${type} PDF generation failed:`, error);
       setMessage(
         error instanceof Error
           ? error.message
-          : "Unable to generate PDF."
+          : "Unable to generate PDF. Check the browser console for details."
       );
     } finally {
       setBusy(false);
@@ -2826,6 +3145,7 @@ export default function PricingAndQuotationsPage() {
 
           <div className="flex flex-wrap gap-2">
             <button
+              type="button"
               onClick={addSpace}
               className="rounded-lg bg-red-800 px-4 py-2.5 text-sm font-semibold text-white"
             >
@@ -2833,6 +3153,7 @@ export default function PricingAndQuotationsPage() {
             </button>
 
             <button
+              type="button"
               onClick={() => generatePdf("internal")}
               disabled={busy}
               className="rounded-lg border bg-white px-4 py-2.5 text-sm font-semibold disabled:opacity-50"
@@ -2841,6 +3162,7 @@ export default function PricingAndQuotationsPage() {
             </button>
 
             <button
+              type="button"
               onClick={() => generatePdf("customer")}
               disabled={busy}
               className="rounded-lg bg-neutral-900 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
@@ -2853,6 +3175,22 @@ export default function PricingAndQuotationsPage() {
         {message && (
           <div className="rounded-lg border bg-white px-4 py-3 text-sm">
             {message}
+          </div>
+        )}
+
+        {pdfDownload && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-green-300 bg-green-50 px-4 py-3 text-sm text-green-900">
+            <div>
+              <strong>{pdfDownload.label} is ready.</strong>
+              <p className="text-xs">{pdfDownload.filename}</p>
+            </div>
+            <a
+              href={pdfDownload.url}
+              download={pdfDownload.filename}
+              className="rounded-lg bg-neutral-900 px-4 py-2 font-semibold text-white hover:bg-neutral-700"
+            >
+              Download PDF
+            </a>
           </div>
         )}
 
@@ -3091,6 +3429,44 @@ export default function PricingAndQuotationsPage() {
 
         {tab === "layout" && activeSpace && (
           <section className="space-y-5">
+            {(["TV Unit", "Wardrobe"].includes(activeSpace.projectType)) && activeSpace.walls.length > 0 && (
+              <div className="rounded-xl border bg-white p-5">
+                <h2 className="text-lg font-bold">Wall width and height capacity</h2>
+                <p className="mt-1 text-xs text-neutral-500">Each wall is checked against its installed cabinet/component run and maximum height. Green means the dimensions fit; red means the layout exceeds the site dimensions.</p>
+                <div className="mt-4 grid gap-3 lg:grid-cols-2">
+                  {activeSpace.walls.map((wall) => {
+                    const metrics = getSpaceCapacityMetrics(activeSpace, wall);
+                    return (
+                      <div key={wall.id} className="rounded-lg border p-3">
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <strong className="text-sm">{wall.name}</strong>
+                          <span className="text-xs text-neutral-500">{wall.length}cm × {wall.height}cm</span>
+                        </div>
+                        <div className="space-y-2">
+                          {metrics.map((metric) => {
+                            const fits = metric.used <= metric.total + 0.001;
+                            const remaining = Math.max(0, metric.total - metric.used);
+                            const ratio = metric.total > 0 ? Math.min(100, (metric.used / metric.total) * 100) : 0;
+                            return (
+                              <div key={metric.label} className={`rounded-lg border p-2 text-xs ${fits ? "border-green-300 bg-green-50 text-green-900" : "border-red-300 bg-red-50 text-red-900"}`}>
+                                <div className="flex items-center justify-between gap-2">
+                                  <strong>{metric.label}</strong>
+                                  <span className="font-semibold">{fits ? "Fits" : "Exceeds"}</span>
+                                </div>
+                                <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/80">
+                                  <div className={`h-full rounded-full ${fits ? "bg-green-600" : "bg-red-600"}`} style={{ width: `${ratio}%` }} />
+                                </div>
+                                <p className="mt-1 tabular-nums">{metric.used.toFixed(1)}{metric.unit} used of {metric.total.toFixed(1)}{metric.unit} total · {remaining.toFixed(1)}{metric.unit} remaining</p>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             {activeSpace.projectType === "Kitchen" ? (<>
             <div className="rounded-xl border bg-white p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -3128,6 +3504,7 @@ export default function PricingAndQuotationsPage() {
                       if (!a.isRemaining && b.isRemaining) return -1;
                       return 0;
                     });
+                  const heightUsage = getKitchenWallHeightUsage(wall, wallCabinets);
 
                   const wcExceeded =
                     usage.wc > usage.upperAvailable + 0.001;
@@ -3242,7 +3619,7 @@ export default function PricingAndQuotationsPage() {
 
                       <div
                         className={`mt-4 rounded-lg p-3 text-sm ${
-                          floorExceeded || upperExceeded
+                          floorExceeded || upperExceeded || heightUsage.exceeded
                             ? "border border-red-300 bg-red-50 text-red-900"
                             : "bg-green-50 text-green-900"
                         }`}
@@ -3268,6 +3645,9 @@ export default function PricingAndQuotationsPage() {
 
                         <span className="block text-xs">
                           Loft level: {usage.loft.toFixed(1)}cm
+                        </span>
+                        <span className="block text-xs">
+                          Vertical arrangement: {heightUsage.used.toFixed(1)}cm used of {wall.height}cm total · {heightUsage.remaining.toFixed(1)}cm remaining
                         </span>
 
                         {floorExceeded && (
@@ -3438,6 +3818,27 @@ export default function PricingAndQuotationsPage() {
             </>) : activeSpace.projectType === "Door" ? (
               <div className="space-y-5">
                 <div className="rounded-xl border bg-white p-5">
+                  <h3 className="font-semibold">Door opening / site dimensions</h3>
+                  {activeSpace.walls[0] && (() => {
+                    const wall = activeSpace.walls[0];
+                    const totalDoorWidth = activeSpace.door.width * Math.max(1, activeSpace.door.quantity);
+                    const widthFits = totalDoorWidth <= wall.length + 0.001;
+                    const heightFits = activeSpace.door.height <= wall.height + 0.001;
+                    const fits = widthFits && heightFits;
+                    return <>
+                      <div className="mt-3 grid gap-3 sm:grid-cols-3">
+                        <label><span className={labelClass}>Opening width / wall length (cm)</span><input className={inputClass} type="number" min="1" value={wall.length} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, walls: space.walls.map(item => item.id === wall.id ? { ...item, length: num(e.target.value) } : item) }))} /></label>
+                        <label><span className={labelClass}>Opening / wall height (cm)</span><input className={inputClass} type="number" min="1" value={wall.height} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, walls: space.walls.map(item => item.id === wall.id ? { ...item, height: num(e.target.value) } : item) }))} /></label>
+                        <label><span className={labelClass}>Wall / opening name</span><input className={inputClass} value={wall.name} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, walls: space.walls.map(item => item.id === wall.id ? { ...item, name: e.target.value } : item) }))} /></label>
+                      </div>
+                      <div className={`mt-3 rounded-lg border p-3 text-sm ${fits ? "border-green-300 bg-green-50 text-green-800" : "border-red-300 bg-red-50 text-red-800"}`}>
+                        <strong>{fits ? "Door dimensions fit" : "Door dimensions exceed the site opening"}</strong>
+                        <p className="mt-1">Width: {totalDoorWidth.toFixed(1)}cm used ({activeSpace.door.quantity} × {activeSpace.door.width}cm) of {wall.length}cm total · {Math.max(0, wall.length - totalDoorWidth).toFixed(1)}cm remaining. Height: {activeSpace.door.height.toFixed(1)}cm used of {wall.height}cm total · {Math.max(0, wall.height - activeSpace.door.height).toFixed(1)}cm remaining.</p>
+                      </div>
+                    </>;
+                  })()}
+                </div>
+                <div className="rounded-xl border bg-white p-5">
                   <h2 className="text-lg font-bold">{activeSpace.name} – door leaf specification</h2>
                   <p className="mt-2 text-sm text-neutral-600">Choose the actual leaf construction. 36mm uses two bonded 18mm boards. 40mm uses the same two 18mm boards plus one selected black 4mm back layer. The selected back-panel board in Default materials is used for that third layer.</p>
                   <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -3446,7 +3847,8 @@ export default function PricingAndQuotationsPage() {
                     <label><span className={labelClass}>Number of doors</span><input className={inputClass} type="number" min="1" step="1" value={activeSpace.door.quantity} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, quantity: Math.max(1, Math.floor(num(e.target.value, 1))) } }))} /></label>
                     <label><span className={labelClass}>Door leaf construction</span><select className={inputClass} value={activeSpace.door.leafConstruction} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, leafConstruction: e.target.value as DoorSpec["leafConstruction"] } }))}><option value="36mm">36mm – 2 × 18mm boards</option><option value="40mm">40mm – 2 × 18mm + black 4mm layer</option></select></label>
                     {activeSpace.door.leafConstruction === "40mm" && <label><span className={labelClass}>Black 4mm backing board</span><select className={inputClass} value={activeSpace.door.leafBackMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, leafBackMaterialId: e.target.value } }))}><option value="">Select black 4mm board</option>{doorBackingItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>}
-                    <label><span className={labelClass}>Hinges per door</span><input className={inputClass} type="number" min="0" step="1" value={activeSpace.door.hingesPerDoor} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, hingesPerDoor: Math.max(0, Math.floor(num(e.target.value))) } }))} /></label>
+                    <label><span className={labelClass}>Door hinge type</span><select className={inputClass} value={activeSpace.door.hingeMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, hingeMaterialId: e.target.value } }))}><option value="">Select door hinge from catalogue</option>{doorHingeItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))} / {item.unit || "piece(s)"}</option>)}</select></label>
+                    <label><span className={labelClass}>Door handle / handle set</span><select className={inputClass} value={activeSpace.door.handleMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, handleMaterialId: e.target.value } }))}><option value="">Select door handle from catalogue</option>{doorHandleItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))} / {item.unit || "piece(s)"}</option>)}</select></label>
                     <label className="flex items-center gap-2 pt-6 text-sm"><input type="checkbox" checked={activeSpace.door.slidingDoor} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, slidingDoor: e.target.checked, slidingSets: e.target.checked ? Math.max(1, space.door.slidingSets || 1) : 0 } }))} />Sliding door mechanism</label>
                     {activeSpace.door.slidingDoor && <label><span className={labelClass}>Sliding mechanism sets</span><input className={inputClass} type="number" min="1" step="1" value={activeSpace.door.slidingSets} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, slidingSets: Math.max(1, Math.floor(num(e.target.value, 1))) } }))} /></label>}
                   </div>
@@ -3462,20 +3864,21 @@ export default function PricingAndQuotationsPage() {
                     {(activeSpace.architraves || []).map((item, index) => (
                       <div key={item.id} className="rounded-lg border p-3">
                         <div className="mb-2 flex items-center justify-between"><strong className="text-sm">Architrave section {index + 1}</strong><button onClick={() => removeArchitrave(item.id)} className="text-xs text-red-700">Remove</button></div>
-                        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
                           <label><span className={labelClass}>Face width (cm)</span><input className={inputClass} type="number" min="0" step="0.1" value={item.faceWidth} onChange={e => updateArchitrave(item.id, { faceWidth: num(e.target.value) })} /></label>
                           <label><span className={labelClass}>Length (cm)</span><input className={inputClass} type="number" min="0" step="0.1" value={item.length} onChange={e => updateArchitrave(item.id, { length: num(e.target.value) })} /></label>
                           <label><span className={labelClass}>Quantity</span><input className={inputClass} type="number" min="0" step="1" value={item.quantity} onChange={e => updateArchitrave(item.id, { quantity: Math.max(0, Math.floor(num(e.target.value))) })} /></label>
                           <label><span className={labelClass}>Thickness (mm)</span><input className={inputClass} type="number" min="0" step="0.1" value={item.thickness} onChange={e => updateArchitrave(item.id, { thickness: num(e.target.value) })} /></label>
-                          <label><span className={labelClass}>Price / metre (GH₵)</span><input className={inputClass} type="number" min="0" step="0.01" value={item.unitPricePerMetre} onChange={e => updateArchitrave(item.id, { unitPricePerMetre: num(e.target.value) })} /></label>
+                          <label><span className={labelClass}>Architrave stock board</span><select className={inputClass} value={item.materialId || ""} onChange={e => updateArchitrave(item.id, { materialId: e.target.value })}><option value="">Manual price / metre</option>{backItems.map(board => <option key={board.id} value={board.id}>{itemName(board)} – {money(itemPrice(board))}</option>)}</select></label>
+                          {!item.materialId && <label><span className={labelClass}>Price / metre (GH₵)</span><input className={inputClass} type="number" min="0" step="0.01" value={item.unitPricePerMetre} onChange={e => updateArchitrave(item.id, { unitPricePerMetre: num(e.target.value) })} /></label>}
                         </div>
-                        <p className="mt-2 text-xs text-neutral-500">Calculated length: {(item.length * item.quantity / 100).toFixed(2)} linear metres.</p>
+                        <p className="mt-2 text-xs text-neutral-500">Calculated length: {(item.length * item.quantity / 100).toFixed(2)} linear metres. When a stock board is selected, sheet quantity and board cost are calculated by nesting this section ({item.length} × {item.faceWidth}cm, quantity {item.quantity}).</p>
                       </div>
                     ))}
                     {(activeSpace.architraves || []).length === 0 && <p className="rounded-lg border border-dashed p-3 text-sm text-neutral-500">No architrave sections added. Add each required length and quantity.</p>}
                   </div>
                 </div>
-                <div className="rounded-xl border bg-white p-5"><h3 className="font-bold">Door production hardware</h3><p className="mt-2 text-sm text-neutral-600">Door hinge packs are calculated from the number of leaves multiplied by hinges per door. Two physical hinges make one GH₵50 pack. One push-to-open mechanism is included for each door leaf. Sliding mechanisms are costed separately.</p></div>
+                <div className="rounded-xl border bg-white p-5"><h3 className="font-bold">Door production hardware</h3><p className="mt-2 text-sm text-neutral-600">Door projects use the selected entrance/door hinge and handle catalogue items, not cabinet hinges or cabinet push-to-open mechanisms. The estimator plans three hinges per leaf, converting the quantity into catalogue pairs or packs where the unit specifies them. One selected handle or handle set is costed per door leaf. Sliding mechanisms remain separate.</p></div>
               </div>
             ) : activeSpace.projectType === "Wardrobe" ? (
               <div className="space-y-5">
@@ -3513,11 +3916,10 @@ export default function PricingAndQuotationsPage() {
                 {activeSpace.walls.map((wall) => {
                   const wallBoxes = (activeSpace.wardrobeBoxes || []).filter(box => box.wallId === wall.id);
                   const usedWidth = wallBoxes.reduce((sum, box) => sum + box.width * Math.max(1, Math.floor(box.quantity || 1)), 0);
-                  const remainingWidth = Math.max(0, wall.length - usedWidth);
                   return (
                     <div key={wall.id} className="rounded-xl border-2 border-neutral-200 bg-neutral-50 p-4">
                       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                        <div><h3 className="text-base font-bold">{wall.name} – wardrobe box section</h3><p className="text-xs text-neutral-500">{usedWidth.toFixed(1)}cm allocated of {wall.length}cm · {remainingWidth.toFixed(1)}cm remaining · {wall.height}cm wall height</p></div>
+                        <div><h3 className="text-base font-bold">{wall.name} – wardrobe box section</h3><div className={`mt-1 rounded-lg border px-3 py-2 text-xs ${usedWidth <= wall.length + 0.001 ? "border-green-300 bg-green-50 text-green-800" : "border-red-300 bg-red-50 text-red-800"}`}><strong>{usedWidth <= wall.length + 0.001 ? "Wardrobe width fits" : "Wardrobe width exceeds wall"}</strong><p>{usedWidth.toFixed(1)}cm used of {wall.length}cm total · {Math.max(0, wall.length - usedWidth).toFixed(1)}cm remaining · wall height {wall.height}cm</p></div></div>
                         <span className="rounded-full bg-white px-3 py-1 text-xs font-semibold">{wallBoxes.length} wardrobe box(es)</span>
                       </div>
 
@@ -3579,9 +3981,11 @@ export default function PricingAndQuotationsPage() {
                               <p className="mt-2 text-xs text-neutral-500">Loft width is automatically {box.width}cm, matching the main wardrobe box. Loft drawers are not included.</p>
                             </div>
 
-                            {exceedsWallHeight && (
-                              <p className="mt-3 rounded-lg border border-red-300 bg-red-50 p-3 text-sm font-semibold text-red-700">Total height alert: wardrobe and loft total {totalHeight}cm, exceeding {wall.name} height of {wall.height}cm. Reduce the loft height or wardrobe height.</p>
-                            )}
+                            <div className={`mt-3 rounded-lg border p-3 text-sm ${exceedsWallHeight ? "border-red-300 bg-red-50 text-red-800" : "border-green-300 bg-green-50 text-green-800"}`}>
+                              <strong>{exceedsWallHeight ? "Wardrobe / loft height exceeds wall" : "Wardrobe / loft height fits"}</strong>
+                              <p className="mt-1">{totalHeight.toFixed(1)}cm used of {wall.height}cm total · {Math.max(0, wall.height - totalHeight).toFixed(1)}cm remaining.</p>
+                              {exceedsWallHeight && <p className="mt-1 font-semibold">Reduce the loft height or wardrobe body height.</p>}
+                            </div>
                             <p className="mt-3 rounded-lg bg-neutral-50 p-3 text-xs text-neutral-600">Estimated hanger rail: {((internalWidth / 100) * box.hangerRails * box.quantity).toFixed(2)}m for this box quantity. Main doors: {box.doors + box.glassDoors}; loft doors: {box.loftEnabled ? box.loftDoors + box.loftGlassDoors : 0}. Example: 2 doors × 4 hinges per door = 8 individual hinges = 4 packs at GH₵50 per 2-hinge pack. Back panels are costed using the selected board type.</p>
                           </div>
                         );
@@ -3599,7 +4003,14 @@ export default function PricingAndQuotationsPage() {
               <div className="space-y-5">
                 <div className="rounded-xl border bg-white p-5">
                   <div className="flex items-center justify-between gap-3"><div><h3 className="font-semibold">TV media-wall dimensions</h3><p className="mt-1 text-xs text-neutral-500">Use separate walls for corner or multi-wall media units.</p></div><button onClick={addWall} className="rounded-lg border px-3 py-2 text-xs font-semibold">+ Add wall</button></div>
-                  <div className="mt-4 grid gap-3 md:grid-cols-2">{activeSpace.walls.map(wall => <div key={wall.id} className="rounded-lg border p-3"><div className="mb-2 flex justify-between"><strong className="text-sm">{wall.name}</strong><button onClick={() => removeWall(wall.id)} className="text-xs text-red-700">Remove wall</button></div><div className="grid grid-cols-3 gap-2"><label><span className={labelClass}>Name</span><input className={inputClass} value={wall.name} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, walls: space.walls.map(x => x.id === wall.id ? { ...x, name: e.target.value } : x) }))} /></label><label><span className={labelClass}>Length (cm)</span><input className={inputClass} type="number" value={wall.length} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, walls: space.walls.map(x => x.id === wall.id ? { ...x, length: num(e.target.value) } : x) }))} /></label><label><span className={labelClass}>Height (cm)</span><input className={inputClass} type="number" value={wall.height} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, walls: space.walls.map(x => x.id === wall.id ? { ...x, height: num(e.target.value) } : x) }))} /></label></div></div>)}</div>
+                  <div className="mt-4 grid gap-3 md:grid-cols-2">{activeSpace.walls.map(wall => {
+                    const assigned = (activeSpace.tvComponents || []).filter(component => component.wallId === wall.id);
+                    const cabinetRun = assigned.filter(component => ["Tall unit", "TV console"].includes(component.kind)).reduce((sum, component) => sum + component.width * component.quantity, 0);
+                    const largestComponentWidth = assigned.reduce((max, component) => Math.max(max, component.width), 0);
+                    const tallestComponentHeight = assigned.reduce((max, component) => Math.max(max, component.height), 0);
+                    const fits = cabinetRun <= wall.length + 0.001 && largestComponentWidth <= wall.length + 0.001 && tallestComponentHeight <= wall.height + 0.001;
+                    return <div key={wall.id} className="rounded-lg border p-3"><div className="mb-2 flex justify-between"><strong className="text-sm">{wall.name}</strong><button onClick={() => removeWall(wall.id)} className="text-xs text-red-700">Remove wall</button></div><div className="grid grid-cols-3 gap-2"><label><span className={labelClass}>Name</span><input className={inputClass} value={wall.name} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, walls: space.walls.map(x => x.id === wall.id ? { ...x, name: e.target.value } : x) }))} /></label><label><span className={labelClass}>Length (cm)</span><input className={inputClass} type="number" value={wall.length} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, walls: space.walls.map(x => x.id === wall.id ? { ...x, length: num(e.target.value) } : x) }))} /></label><label><span className={labelClass}>Height (cm)</span><input className={inputClass} type="number" value={wall.height} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, walls: space.walls.map(x => x.id === wall.id ? { ...x, height: num(e.target.value) } : x) }))} /></label></div><div className={`mt-3 rounded-lg border p-2 text-xs ${fits ? "border-green-300 bg-green-50 text-green-800" : "border-red-300 bg-red-50 text-red-800"}`}><strong>{fits ? "Components fit this wall" : "One or more components exceed this wall"}</strong><p className="mt-1">Cabinet run: {cabinetRun.toFixed(1)}cm used of {wall.length}cm ({Math.max(0, wall.length - cabinetRun).toFixed(1)}cm remaining). Largest component width: {largestComponentWidth.toFixed(1)}cm. Tallest component: {tallestComponentHeight.toFixed(1)}cm used of {wall.height}cm total · {Math.max(0, wall.height - tallestComponentHeight).toFixed(1)}cm remaining vertically.</p></div></div>;
+                  })}</div>
                 </div>
 
                 <div className="rounded-xl border bg-white p-5">
@@ -3641,6 +4052,36 @@ export default function PricingAndQuotationsPage() {
             ) : activeSpace.projectType === "Bed" ? (
               <div className="space-y-5">
                 <div className="rounded-xl border bg-white p-5">
+                  <h3 className="font-semibold">Bed / headboard wall capacity</h3>
+                  {activeSpace.walls[0] && (() => {
+                    const wall = activeSpace.walls[0];
+                    const bedInstalledWidth = Math.max(
+                      activeSpace.bed.width,
+                      activeSpace.bed.wallCladding ? activeSpace.bed.wallCladdingWidth : 0
+                    );
+                    const widthFits = bedInstalledWidth <= wall.length + 0.001;
+                    const bedVerticalUsed = Math.max(
+                      activeSpace.bed.frameHeight,
+                      activeSpace.bed.headboardHeight,
+                      activeSpace.bed.wallCladding ? activeSpace.bed.wallCladdingHeight : 0
+                    );
+                    const heightFits = bedVerticalUsed <= wall.height + 0.001;
+                    const fits = widthFits && heightFits;
+                    return <>
+                      <div className="mt-3 grid gap-3 sm:grid-cols-3">
+                        <label><span className={labelClass}>Wall width / length (cm)</span><input className={inputClass} type="number" min="1" value={wall.length} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, walls: space.walls.map(item => item.id === wall.id ? { ...item, length: num(e.target.value) } : item) }))} /></label>
+                        <label><span className={labelClass}>Wall height (cm)</span><input className={inputClass} type="number" min="1" value={wall.height} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, walls: space.walls.map(item => item.id === wall.id ? { ...item, height: num(e.target.value) } : item) }))} /></label>
+                        <label><span className={labelClass}>Wall name</span><input className={inputClass} value={wall.name} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, walls: space.walls.map(item => item.id === wall.id ? { ...item, name: e.target.value } : item) }))} /></label>
+                      </div>
+                      <div className={`mt-3 rounded-lg border p-3 text-sm ${fits ? "border-green-300 bg-green-50 text-green-800" : "border-red-300 bg-red-50 text-red-800"}`}>
+                        <strong>{fits ? "Bed dimensions fit" : "Bed / headboard exceeds available wall dimensions"}</strong>
+                        <p className="mt-1">Width: {bedInstalledWidth.toFixed(1)}cm used of {wall.length}cm total · {Math.max(0, wall.length - bedInstalledWidth).toFixed(1)}cm remaining. Vertical envelope: {bedVerticalUsed.toFixed(1)}cm used of {wall.height}cm total · {Math.max(0, wall.height - bedVerticalUsed).toFixed(1)}cm remaining.</p>
+                        {activeSpace.bed.wallCladding && <p>Cladding: {activeSpace.bed.wallCladdingWidth}W × {activeSpace.bed.wallCladdingHeight}H cm.</p>}
+                      </div>
+                    </>;
+                  })()}
+                </div>
+                <div className="rounded-xl border bg-white p-5">
                   <h2 className="text-lg font-bold">{activeSpace.name} – bed frame estimator</h2>
                   <p className="mt-1 text-sm text-neutral-600">Select the construction thickness of each bed component. A 36mm member is calculated as two bonded 18mm boards. Slat quantities are calculated from the bed length and clear spacing.</p>
                   <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -3667,10 +4108,10 @@ export default function PricingAndQuotationsPage() {
 
                 <div className="rounded-xl border bg-white p-5">
                   <h3 className="font-semibold">Bed frame fasteners and brackets</h3>
-                  <p className="mt-1 text-xs text-neutral-500">Select the correct bed connector, frame bracket or fastener from the hardware catalogue and enter the quantity required for this bed.</p>
+                  <p className="mt-1 text-xs text-neutral-600">Metal bed rail fasteners are included automatically: four complete sets per bed at the saved KBX price of GH₵400 per set.</p>
                   <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                    <label><span className={labelClass}>Fastener / bracket item</span><select className={inputClass} value={activeSpace.bed.frameFastenerMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, bed: { ...space.bed, frameFastenerMaterialId: e.target.value } }))}><option value="">Select bed fastener / bracket</option>{catalogue.filter(item => /hardware|fastener|bracket|connector|bed fitting|bed frame/i.test(`${item.category || ""} ${itemName(item)}`)).map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))} / {item.unit || "piece"}</option>)}</select></label>
-                    <label><span className={labelClass}>Fastener / bracket quantity</span><input className={inputClass} type="number" min="0" value={activeSpace.bed.frameFastenerQuantity} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, bed: { ...space.bed, frameFastenerQuantity: Math.max(0, Math.floor(num(e.target.value))) } }))} /></label>
+                    <div className="rounded-lg border bg-neutral-50 p-3"><span className={labelClass}>Fastener sets</span><strong className="block text-lg">4 sets</strong><span className="text-xs text-neutral-500">Four-piece fixing allowance per bed</span></div>
+                    <div className="rounded-lg border bg-neutral-50 p-3"><span className={labelClass}>Fastener cost</span><strong className="block text-lg">{money(4 * 400)}</strong><span className="text-xs text-neutral-500">GH₵400 per set × 4 sets</span></div>
                   </div>
                 </div>
               </div>
@@ -3700,6 +4141,13 @@ export default function PricingAndQuotationsPage() {
                   <button onClick={addFabricationPanel} className="rounded-lg bg-red-800 px-4 py-2 text-sm font-semibold text-white">+ Add component / panel row</button>
                 </div>
                 <div className="rounded-xl border bg-white p-5"><h3 className="font-bold">Component schedule guidance</h3><p className="mt-2 text-sm text-neutral-600">Wardrobe: enter carcass sides, top/bottom, dividers, shelves, doors, drawer parts, backs, fillers and end panels. TV Unit: enter base/wall cabinet panels, shelves, T-shelves, drawer parts and backdrop panels. Bed: enter side rails, headboard, footboard, support/slat panels and storage components. Full Interior: create a separate named space for each room, then enter that room’s joinery and panel schedule.</p></div>
+              </div>
+            )}
+            {activeSpace.projectType !== "Kitchen" && (calculations.find((item) => item.space.id === activeSpace.id)?.layoutWarnings.length || 0) > 0 && (
+              <div className="mt-4 space-y-2">
+                {calculations.find((item) => item.space.id === activeSpace.id)?.layoutWarnings.map((warning) => (
+                  <p key={warning} className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm font-semibold text-red-800">{warning}</p>
+                ))}
               </div>
             )}
           </section>
@@ -3860,7 +4308,7 @@ export default function PricingAndQuotationsPage() {
             <div className="rounded-xl border bg-white p-5 lg:col-span-2">
               <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">Additional materials & extra boards – {activeSpace.name}</h2><p className="mt-1 text-xs text-neutral-500">Add extra full sheets outside the main cutting-list calculation, including end panels, fillers, decorative boards, wastage allowance and replacement sheets. This section is available for every project type. Select the board, enter the number of sheets and set the unit to sheet(s). These are added on top of the main cutting-list requirement and are not merged into its nesting calculation.</p></div></div>
               {(activeSpace.additionalMaterials || []).length === 0 && <p className="mt-3 rounded-lg bg-neutral-50 p-3 text-sm text-neutral-500">No additional materials added.</p>}
-              <div className="mt-3 space-y-3">{(activeSpace.additionalMaterials || []).map((item, index) => <div key={item.id} className="grid gap-3 rounded-lg border p-3 sm:grid-cols-2 lg:grid-cols-5"><label className="lg:col-span-2"><span className={labelClass}>Catalogue board / material / item</span><select className={inputClass} value={item.catalogueId} onChange={(event) => { const selected = catalogue.find((entry) => entry.id === event.target.value); updateAdditionalMaterial(item.id, { catalogueId: event.target.value, description: selected ? itemName(selected) : item.description, unit: selected && boardItems.some((board) => board.id === selected.id) ? "sheet(s)" : (selected?.unit || item.unit), unitPrice: selected ? itemPrice(selected) : item.unitPrice }); }}><option value="">Manual item / choose catalogue</option>{catalogue.filter((entry) => entry.is_active !== false).map((entry) => <option key={entry.id} value={entry.id}>{itemName(entry)} – {money(itemPrice(entry))}</option>)}</select></label><label><span className={labelClass}>Description</span><input className={inputClass} value={item.description} onChange={(event) => updateAdditionalMaterial(item.id, { description: event.target.value })} /></label><label><span className={labelClass}>Quantity</span><input className={inputClass} type="number" min="0" step="0.01" value={item.quantity} onChange={(event) => updateAdditionalMaterial(item.id, { quantity: num(event.target.value) })} /></label><label><span className={labelClass}>Unit</span><select className={inputClass} value={item.unit} onChange={(event) => updateAdditionalMaterial(item.id, { unit: event.target.value })}><option value="sheet(s)">Sheet(s)</option><option value="board(s)">Board(s)</option><option value="piece(s)">Piece(s)</option><option value="set(s)">Set(s)</option><option value="length(s)">Length(s)</option><option value="item(s)">Item(s)</option></select></label><div className="flex items-end gap-2"><label className="min-w-0 flex-1"><span className={labelClass}>Unit price (GH₵)</span><input className={inputClass} type="number" min="0" value={item.unitPrice} onChange={(event) => updateAdditionalMaterial(item.id, { unitPrice: num(event.target.value) })} /></label><button onClick={() => updateSpace(activeSpace.id, (space) => ({ ...space, additionalMaterials: (space.additionalMaterials || []).filter((entry) => entry.id !== item.id) }))} className="mb-1 text-xs font-semibold text-red-700">Remove</button></div><p className="text-xs text-neutral-500 sm:col-span-2 lg:col-span-5">Line total: <strong>{money(item.quantity * item.unitPrice)}</strong></p></div>)}</div>
+              <div className="mt-3 space-y-3">{(activeSpace.additionalMaterials || []).map((item) => <div key={item.id} className="grid gap-3 rounded-lg border p-3 sm:grid-cols-2 lg:grid-cols-5"><label className="lg:col-span-2"><span className={labelClass}>Catalogue board / material / item</span><select className={inputClass} value={item.catalogueId} onChange={(event) => { const selected = catalogue.find((entry) => entry.id === event.target.value); updateAdditionalMaterial(item.id, { catalogueId: event.target.value, description: selected ? itemName(selected) : item.description, unit: selected && boardItems.some((board) => board.id === selected.id) ? "sheet(s)" : (selected?.unit || item.unit), unitPrice: selected ? itemPrice(selected) : item.unitPrice }); }}><option value="">Manual item / choose catalogue</option>{catalogue.filter((entry) => entry.is_active !== false).map((entry) => <option key={entry.id} value={entry.id}>{itemName(entry)} – {money(itemPrice(entry))}</option>)}</select></label><label><span className={labelClass}>Description</span><input className={inputClass} value={item.description} onChange={(event) => updateAdditionalMaterial(item.id, { description: event.target.value })} /></label><label><span className={labelClass}>Quantity</span><input className={inputClass} type="number" min="0" step="0.01" value={item.quantity} onChange={(event) => updateAdditionalMaterial(item.id, { quantity: num(event.target.value) })} /></label><label><span className={labelClass}>Unit</span><select className={inputClass} value={item.unit} onChange={(event) => updateAdditionalMaterial(item.id, { unit: event.target.value })}><option value="sheet(s)">Sheet(s)</option><option value="board(s)">Board(s)</option><option value="piece(s)">Piece(s)</option><option value="set(s)">Set(s)</option><option value="length(s)">Length(s)</option><option value="item(s)">Item(s)</option></select></label><div className="flex items-end gap-2"><label className="min-w-0 flex-1"><span className={labelClass}>Unit price (GH₵)</span><input className={inputClass} type="number" min="0" value={item.unitPrice} onChange={(event) => updateAdditionalMaterial(item.id, { unitPrice: num(event.target.value) })} /></label><button onClick={() => updateSpace(activeSpace.id, (space) => ({ ...space, additionalMaterials: (space.additionalMaterials || []).filter((entry) => entry.id !== item.id) }))} className="mb-1 text-xs font-semibold text-red-700">Remove</button></div><p className="text-xs text-neutral-500 sm:col-span-2 lg:col-span-5">Line total: <strong>{money(item.quantity * item.unitPrice)}</strong></p></div>)}</div>
               <div className="mt-4 flex justify-start">
                 <button onClick={addAdditionalMaterial} className="rounded-lg bg-red-800 px-3 py-2 text-xs font-bold text-white">+ Add extra board / item</button>
               </div>
@@ -3975,6 +4423,30 @@ export default function PricingAndQuotationsPage() {
                       </tbody>
                     </table>
                   </div>
+
+                  {calculation.cutList.length === 0 && ["Wardrobe", "TV Unit", "Bed", "Door"].includes(calculation.space.projectType) && (
+                    <div className="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+                      No automatic panel cut list was produced for this space. Check that the carcass, door/front, back-panel and project-specific board selections are complete. A board sheet count cannot be priced until a valid board is assigned to the required panels.
+                    </div>
+                  )}
+                  {calculation.cutList.length > 0 && (
+                    <div className="mt-4 rounded-lg border border-neutral-200 bg-neutral-50 p-3">
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="font-semibold">Automatic panel cutting list</h4>
+                        <span className="text-xs text-neutral-500">{calculation.cutList.reduce((sum, panel) => sum + panel.quantity, 0)} panels</span>
+                      </div>
+                      <p className="mb-3 text-xs text-neutral-500">These actual component dimensions are used for sheet nesting. The material costing lines above show the number of stock sheets, the catalogue price per sheet and the total board cost. The same panel schedule and sheet purchase summary are included in the internal PDF.</p>
+                      <div className="overflow-x-auto">
+                        <table className="w-full min-w-[560px] text-left text-xs">
+                          <thead className="bg-white uppercase text-neutral-500"><tr><th className="p-2">Panel / component</th><th className="p-2">Material</th><th className="p-2 text-right">Cut size (cm)</th><th className="p-2 text-right">Qty</th></tr></thead>
+                          <tbody>{calculation.cutList.map((panel) => {
+                            const material = catalogue.find((item) => item.id === panel.materialId);
+                            return <tr key={panel.id} className="border-t"><td className="p-2">{panel.component}</td><td className="p-2">{material ? itemName(material) : "Material not selected"}</td><td className="p-2 text-right tabular-nums">{panel.width.toFixed(1)} × {panel.height.toFixed(1)}</td><td className="p-2 text-right tabular-nums">{panel.quantity}</td></tr>;
+                          })}</tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
                 </div>
               ))}
 
@@ -4035,6 +4507,7 @@ export default function PricingAndQuotationsPage() {
               </div>
 
               <button
+                type="button"
                 onClick={() => generatePdf("customer")}
                 disabled={busy}
                 className="rounded-lg bg-red-800 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
@@ -4163,6 +4636,7 @@ export default function PricingAndQuotationsPage() {
 
             <div className="mt-5 flex flex-wrap gap-3">
               <button
+                type="button"
                 onClick={() => generatePdf("internal")}
                 disabled={busy}
                 className="rounded-lg border px-4 py-2.5 text-sm font-semibold disabled:opacity-50"
@@ -4171,6 +4645,7 @@ export default function PricingAndQuotationsPage() {
               </button>
 
               <button
+                type="button"
                 onClick={() => generatePdf("customer")}
                 disabled={busy}
                 className="rounded-lg bg-neutral-900 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
@@ -4205,11 +4680,14 @@ export default function PricingAndQuotationsPage() {
 
         <p className="text-xs text-neutral-500">
           Board nesting consolidates panels by selected material and
-          specified colour within each space. The estimate
-          reserves 1cm edge trim and 4mm saw kerf, but does not yet enforce
-          grain direction or workshop-specific cutting constraints. Review
-          any oversized-panel warnings before procurement. Worktop estimation assumes 840cm of 60cm-deep strips
-          per sheet. Glass sheet nesting is calculated separately from aluminium glass-door profile lengths; each individual glass door has its own perimeter allowance.
+          specified colour within each space. It tests six panel orders, three
+          free-rectangle fit heuristics and two guillotine split directions,
+          reserves 1cm edge trim and 4mm saw kerf, and permits panel rotation.
+          Grain direction, edge-banding constraints and the workshop saw
+          sequence are not stored in the catalogue, so this remains a planning
+          estimate rather than a guaranteed global optimum. Review oversized
+          panel warnings before procurement. Glass sheets and aluminium
+          glass-door profiles are calculated separately.
         </p>
       </div>
     </main>

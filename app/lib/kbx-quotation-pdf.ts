@@ -186,7 +186,14 @@ function drawRight(
 
 async function embedBrandLogo(pdf: PDFDocument): Promise<PDFImage | undefined> {
   try {
-    const response = await fetch("/kbx-logo.svg", { cache: "force-cache" });
+    const controller = new AbortController();
+    const fetchTimeout = window.setTimeout(() => controller.abort(), 2500);
+    let response: Response;
+    try {
+      response = await fetch("/kbx-logo.svg", { cache: "force-cache", signal: controller.signal });
+    } finally {
+      window.clearTimeout(fetchTimeout);
+    }
     if (!response.ok) return undefined;
 
     const svgText = await response.text();
@@ -197,8 +204,9 @@ async function embedBrandLogo(pdf: PDFDocument): Promise<PDFImage | undefined> {
       const imageElement = new Image();
       imageElement.decoding = "async";
       const imageLoaded = new Promise<void>((resolve, reject) => {
-        imageElement.onload = () => resolve();
-        imageElement.onerror = () => reject(new Error("Unable to decode KBX logo."));
+        const timeout = window.setTimeout(() => reject(new Error("KBX logo decode timed out.")), 2500);
+        imageElement.onload = () => { window.clearTimeout(timeout); resolve(); };
+        imageElement.onerror = () => { window.clearTimeout(timeout); reject(new Error("Unable to decode KBX logo.")); };
       });
       imageElement.src = objectUrl;
       await imageLoaded;
@@ -220,6 +228,7 @@ async function embedBrandLogo(pdf: PDFDocument): Promise<PDFImage | undefined> {
     return undefined;
   }
 }
+
 function drawBrandHeader(
   page: PDFPage,
   bold: PDFFont,
@@ -341,18 +350,6 @@ function safeFilename(value: string) {
   return value.trim().replace(/[^a-z0-9-_ ]/gi, "").replace(/\s+/g, "-").slice(0, 60) || "quotation";
 }
 
-function downloadPdf(bytes: Uint8Array, filename: string) {
-  const blob = new Blob([bytes as BlobPart], { type: "application/pdf" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 function sumLines(lines: KBXQuotationLine[]) {
   return lines.reduce((total, line) => total + amountOf(line), 0);
 }
@@ -415,6 +412,7 @@ function drawWrappedNote(
   );
   return y - height - 7;
 }
+
 function drawLineRow(
   page: PDFPage,
   line: KBXQuotationLine,
@@ -570,7 +568,8 @@ function drawPaymentTerms(
     .slice(0, 2).forEach((line, index) => drawText(page, line, MARGIN + width + gap + 8, y - 27 - index * 9, regular, 6.7));
   return y - height - 13;
 }
-export async function generateInternalCostingPdf(data: KBXQuotationData) {
+
+export async function generateInternalCostingPdf(data: KBXQuotationData): Promise<{ bytes: Uint8Array; filename: string }> {
   const pdf = await PDFDocument.create();
   pdf.setTitle(`KBX Internal Costing - ${data.quotationNumber}`);
   pdf.setAuthor("KBX Spatial Atelier");
@@ -639,6 +638,35 @@ export async function generateInternalCostingPdf(data: KBXQuotationData) {
       y = drawGroupHeading(page, `${space.name} - ${space.projectType}`, y, bold);
       const spaceInternalLines = space.internalLines ?? space.lines;
       drawInternalLines(spaceInternalLines);
+
+      const boardSheetLines = spaceInternalLines.filter((line) =>
+        line.group === "materials" && /panel stock/i.test(line.description)
+      );
+      if (boardSheetLines.length) {
+        ensureRoom(32 + boardSheetLines.length * 15);
+        y = drawGroupHeading(page, `${space.name} - BOARD SHEET PURCHASE SUMMARY (INCLUDED ABOVE)`, y, bold);
+        for (const line of boardSheetLines) {
+          const lineTotal = Number(line.quantity || 0) * Number(line.unitPrice || 0);
+          y = drawTotalsRow(
+            page,
+            `${line.description} | ${line.quantity} ${line.unit} × ${money(line.unitPrice)}`,
+            lineTotal,
+            y,
+            regular,
+            bold
+          );
+        }
+      } else if (["Wardrobe", "TV Unit", "Bed", "Door"].includes(space.projectType) && !space.cutList?.length) {
+        ensureRoom(48);
+        y = drawWrappedNote(
+          page,
+          `${space.name} board schedule not generated`,
+          "No automatic panel list or board-sheet purchase line was supplied. Check the required carcass, door/front, back-panel or bed-frame board selections in the estimator.",
+          y,
+          regular,
+          bold
+        );
+      }
 
       const totalForGroups = (groups: string[]) => spaceInternalLines
         .filter((line) => groups.includes(line.group))
@@ -758,9 +786,13 @@ export async function generateInternalCostingPdf(data: KBXQuotationData) {
   drawText(page, "CONFIDENTIAL INTERNAL DOCUMENT - NOT FOR CUSTOMER DISTRIBUTION", MARGIN, y - 3, bold, 6.8, RED);
 
   const bytes = await pdf.save();
-  downloadPdf(bytes, `KBX-${safeFilename(data.clientName)}-${data.quotationNumber}-Internal-Costing.pdf`);
+  return {
+    bytes,
+    filename: `KBX-${safeFilename(data.clientName)}-${data.quotationNumber}-Internal-Costing.pdf`,
+  };
 }
-export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
+
+export async function generateCustomerQuotationPdf(data: KBXQuotationData): Promise<{ bytes: Uint8Array; filename: string }> {
   const pdf = await PDFDocument.create();
   pdf.setTitle(`KBX Quotation - ${data.quotationNumber}`);
   pdf.setAuthor("KBX Spatial Atelier");
@@ -823,28 +855,12 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
     y = drawLineRow(page, line, rowNumber, y, regular, bold, { customer: true });
   };
 
-  const drawCustomerGroups = (linesToDraw: KBXQuotationLine[]) => {
-    for (const group of orderedGroups(linesToDraw)) {
-      const grouped = linesToDraw.filter((line) => line.group === group.key);
-      if (!grouped.length) continue;
-      if (y < 100) {
-        pageNumber += 1;
-        page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
-        y = PAGE_HEIGHT - 125;
-        drawHeader();
-      }
-      y = drawGroupHeading(page, group.label, y, bold);
-      grouped.forEach(drawCustomerRow);
-    }
-  };
-
   // Customer PDFs must use the customer-facing lines supplied by the estimator.
   // Never fall back to internalLines here: doing so exposes component costs
   // and defeats TV-unit production-package pricing.
   const quotationLines = data.lines;
 
   const customerGroupOrder: Array<{ key: string; label: string }> = [
-    { key: "production", label: "PRODUCTION PACKAGE" },
     ...GROUPS,
     { key: "labour", label: "LABOUR AND INSTALLATION" },
     { key: "transport", label: "TRANSPORT" },
@@ -974,5 +990,8 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData) {
   drawText(page, "Authorised representative", PAGE_WIDTH - MARGIN - 220, y - 24, regular, 6.5, MUTED);
 
   const bytes = await pdf.save();
-  downloadPdf(bytes, `KBX-${safeFilename(data.clientName)}-${data.quotationNumber}-Quotation.pdf`);
+  return {
+    bytes,
+    filename: `KBX-${safeFilename(data.clientName)}-${data.quotationNumber}-Quotation.pdf`,
+  };
 }
