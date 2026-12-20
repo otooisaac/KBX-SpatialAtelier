@@ -349,6 +349,7 @@ function drawTableHeader(
 function safeFilename(value: string) {
   return value.trim().replace(/[^a-z0-9-_ ]/gi, "").replace(/\s+/g, "-").slice(0, 60) || "quotation";
 }
+
 function sumLines(lines: KBXQuotationLine[]) {
   return lines.reduce((total, line) => total + amountOf(line), 0);
 }
@@ -744,20 +745,20 @@ export async function generateInternalCostingPdf(data: KBXQuotationData): Promis
   const serviceTotal = data.serviceTotal ?? groupTotal(internalLines, "service");
   const markup = data.markup ?? groupTotal(internalLines, "markup");
   const discount = data.discount ?? Math.abs(groupTotal(internalLines, "discount"));
-  const subtotal = data.internalSubtotal ?? (itemSubtotal + accessoryTotal + markup + labourTotal + transportTotal + serviceTotal);
-  const grandTotal = Number(data.grandTotal ?? (subtotal - discount));
+  const subtotal = data.internalSubtotal ?? (itemSubtotal + markup + labourTotal + transportTotal + serviceTotal);
+  const grandTotal = Number(data.grandTotal ?? (subtotal - discount + accessoryTotal));
 
   ensureRoom(170);
   y -= 8;
   y = drawSectionHeading(page, "Cost and quotation summary", y, bold);
   y = drawTotalsRow(page, "Materials, hardware, processing, worktops and glass", itemSubtotal, y, regular, bold);
-  if (accessoryTotal) y = drawTotalsRow(page, "Accessories", accessoryTotal, y, regular, bold);
-  if (markup) y = drawTotalsRow(page, "Markup", markup, y, regular, bold);
+  if (markup) y = drawTotalsRow(page, "Markup on project work", markup, y, regular, bold);
+  y = drawTotalsRow(page, "Project subtotal before discount", subtotal, y, regular, bold, { strong: true });
+  if (discount) y = drawTotalsRow(page, "Discount on project work", discount, y, regular, bold, { negative: true });
+  if (accessoryTotal) y = drawTotalsRow(page, "Fixed-price accessories (after discount)", accessoryTotal, y, regular, bold);
   if (labourTotal) y = drawTotalsRow(page, "Labour and installation", labourTotal, y, regular, bold);
   if (transportTotal) y = drawTotalsRow(page, "Transport", transportTotal, y, regular, bold);
   if (serviceTotal) y = drawTotalsRow(page, "Other services", serviceTotal, y, regular, bold);
-  y = drawTotalsRow(page, "Subtotal before discount", subtotal, y, regular, bold, { strong: true });
-  if (discount) y = drawTotalsRow(page, "Discount", discount, y, regular, bold, { negative: true });
   y = drawFinalTotal(page, grandTotal, y, bold);
 
   if (y < 95) {
@@ -865,18 +866,17 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
     y = drawLineRow(page, line, rowNumber, y, regular, bold, { customer: true });
   };
 
-  // Customer PDFs must use the customer-facing lines supplied by the estimator.
-  // Never fall back to internalLines here: doing so exposes component costs
-  // and defeats TV-unit production-package pricing.
-  const quotationLines = data.lines.filter((line) => line.group !== "markup");
+  // Customer PDFs use only customer-facing lines. Internal component costing
+  // is deliberately never used as a fallback in this document.
+  const quotationLines = data.lines.filter(
+    (line) => !["markup", "discount"].includes(line.group)
+  );
 
   const customerGroupOrder: Array<{ key: string; label: string }> = [
     ...GROUPS,
     { key: "labour", label: "LABOUR AND INSTALLATION" },
     { key: "transport", label: "TRANSPORT" },
     { key: "service", label: "OTHER SERVICES" },
-    { key: "markup", label: "PROJECT MARKUP" },
-    { key: "discount", label: "DISCOUNT" },
   ];
 
   const drawAllCustomerGroups = (linesToDraw: KBXQuotationLine[]) => {
@@ -913,32 +913,54 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
     }
   };
 
-  drawAllCustomerGroups(quotationLines);
+  // Present each construction as its own project-type section, with its own
+  // materials, hardware, processing and accessory categories.
+  if (data.spaces?.length) {
+    for (const space of data.spaces) {
+      const projectLines = (space.lines || []).filter(
+        (line) => !["markup", "discount", "labour", "transport", "service"].includes(line.group)
+      );
+      if (!projectLines.length) continue;
+      if (y < 115) {
+        pageNumber += 1;
+        page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
+        y = PAGE_HEIGHT - 125;
+      }
+      y = drawGroupHeading(page, `${space.projectType.toUpperCase()} - ${space.name.toUpperCase()}`, y, bold);
+      drawAllCustomerGroups(projectLines);
+    }
+    const commercialLines = quotationLines.filter((line) =>
+      ["labour", "transport", "service"].includes(line.group)
+    );
+    if (commercialLines.length) drawAllCustomerGroups(commercialLines);
+  } else {
+    drawAllCustomerGroups(quotationLines);
+  }
 
   const totalFor = (group: string) => groupTotal(quotationLines, group);
-  const categoryRows: Array<[string, number]> = [
-    ["Materials, hardware, production and fabrication", totalFor("production")],
-    ["Materials and boards", totalFor("materials")],
-    ["Hardware and fittings", totalFor("hardware")],
-    ["Fabrication and processing", totalFor("processing")],
-    ["Worktops", totalFor("worktop")],
-    ["Glass", totalFor("glass")],
-    ["Glass profiles", totalFor("glass-profile")],
-    ["Accessories", totalFor("accessory")],
-    ["Labour and installation", totalFor("labour")],
-    ["Transport", totalFor("transport")],
-    ["Other services", totalFor("service")],
-  ];
-  const nonZeroCategoryRows = categoryRows.filter(([, amount]) => amount !== 0);
+  const mainProjectSubtotal = ["production", "materials", "hardware", "processing", "worktop", "glass", "glass-profile"]
+    .reduce((sum, group) => sum + totalFor(group), 0);
+  const accessoryTotal = Number(data.accessoryTotal ?? totalFor("accessory"));
+  const labourTotal = totalFor("labour");
+  const transportTotal = totalFor("transport");
+  const serviceTotal = totalFor("service");
+  const markupTotal = Math.max(0, Number(data.markup || 0));
+  const discountTotal = Math.max(0, Number(data.discount || 0));
+  const subtotalBeforeDiscount = mainProjectSubtotal + markupTotal;
+  const grandTotal = Number(data.grandTotal ?? (
+    subtotalBeforeDiscount - discountTotal + accessoryTotal + labourTotal + transportTotal + serviceTotal
+  ));
 
-  const discountLineTotal = Math.abs(totalFor("discount"));
-  const discountTotal = discountLineTotal || Math.max(0, Number(data.discount || 0));
-  const subtotal = nonZeroCategoryRows.reduce((total, [, amount]) => total + amount, 0);
-  const grandTotal = Number(data.grandTotal ?? (subtotal - discountTotal));
-
+  // Accessories are fixed-price items: they are added after the project
+  // discount and are not included in the discount base.
   const summaryRows: Array<[string, number, boolean?]> = [
-    ...nonZeroCategoryRows,
+    ["Project work subtotal", mainProjectSubtotal],
+    ...(markupTotal ? [["Project markup", markupTotal, false] as [string, number, boolean?]] : []),
     ...(discountTotal ? [["Discount", discountTotal, false] as [string, number, boolean?]] : []),
+    ...(accessoryTotal ? [["Fixed-price accessories", accessoryTotal, false] as [string, number, boolean?]] : []),
+    ...(labourTotal ? [["Labour and installation", labourTotal, false] as [string, number, boolean?]] : []),
+    ...(transportTotal ? [["Transport", transportTotal, false] as [string, number, boolean?]] : []),
+    ...(serviceTotal ? [["Other services", serviceTotal, false] as [string, number, boolean?]] : []),
   ];
 
   const summaryHeight = summaryRows.length * 14 + 45;
@@ -960,7 +982,6 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
       { strong, negative: label === "Discount" }
     );
   }
-  y = drawTotalsRow(page, "Subtotal before discount", subtotal, y, regular, bold, { strong: true });
   y = drawFinalTotal(page, grandTotal, y - 2, bold);
 
   if (y < 175) {
