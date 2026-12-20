@@ -166,6 +166,7 @@ type TvComponent = {
   materialId: string;
   doorMaterialId: string;
   backMaterialId: string;
+  colour?: string;
 };
 type BedSpec = {
   width: number;
@@ -831,12 +832,12 @@ function getSpaceCapacityMetrics(space: Space, wall: Wall): SpaceCapacityMetric[
 
 function generatedProjectPanels(space: Space, catalogue: CatalogueItem[]): FabricationPanel[] {
   const panels: FabricationPanel[] = [];
-  const add = (component: string, materialId: string, width: number, height: number, quantity = 1) => {
+  const add = (component: string, materialId: string, width: number, height: number, quantity = 1, colour = "") => {
     if (width > 0 && height > 0 && quantity > 0 && materialId) {
-      panels.push({ id: uid(), component, materialId, width, height, quantity, colour: "" });
+      panels.push({ id: uid(), component, materialId, width, height, quantity, colour });
     }
   };
-  const addWallCovering = (component: string, materialId: string, width: number, height: number, quantity = 1) => {
+  const addWallCovering = (component: string, materialId: string, width: number, height: number, quantity = 1, colour = "") => {
     if (!materialId || width <= 0 || height <= 0 || quantity <= 0) return;
     const material = catalogue.find(item => item.id === materialId);
     const stock = parseBoardDimensions(material?.dimensions);
@@ -846,7 +847,7 @@ function generatedProjectPanels(space: Space, catalogue: CatalogueItem[]): Fabri
     for (let unit = 0; unit < quantity; unit++) {
       for (let y = 0; y < height; y += maxH) {
         for (let x = 0; x < width; x += maxW) {
-          add(component, materialId, Math.min(maxW, width - x), Math.min(maxH, height - y), 1);
+          add(component, materialId, Math.min(maxW, width - x), Math.min(maxH, height - y), 1, colour);
         }
       }
     }
@@ -925,7 +926,8 @@ function generatedProjectPanels(space: Space, catalogue: CatalogueItem[]): Fabri
       const material = catalogue.find(item => item.id === mat);
       const t = boardThicknessCm(material, 1.8);
       if (c.kind === "Backdrop") {
-        addWallCovering(`${tag} back panel`, backMat, c.width, c.height, quantity);
+        // A TV backdrop is one selected decorative wood panel, not a carcass/back-panel assembly.
+        addWallCovering(`${tag} backdrop wood panel`, mat, c.width, c.height, quantity, c.colour || "");
         return;
       }
       if (c.kind === "Fluted panel" || c.kind === "Stone worktop") return;
@@ -1147,7 +1149,8 @@ function calculateFabricationSpace(
       const doorMat = component.doorMaterialId || space.doorMaterialId || mat;
       const backMat = component.backMaterialId || space.backMaterialId;
       if (!mat && !["Fluted panel", "Stone worktop", "Backdrop"].includes(component.kind)) warnings.push(`${tag}: select a carcass or shelf board.`);
-      if (["Tall unit", "TV console", "Backdrop"].includes(component.kind) && !backMat) warnings.push(`${tag}: select a back-panel board. No 4mm default is assumed.`);
+      if (["Tall unit", "TV console"].includes(component.kind) && !backMat) warnings.push(`${tag}: select a back-panel board. No 4mm default is assumed.`);
+      if (component.kind === "Backdrop" && !mat) warnings.push(`${tag}: select the Backdrop Wood Panel board type.`);
       if ((component.doors > 0 || component.drawers > 0) && !doorMat) warnings.push(`${tag}: select a door / drawer-front board.`);
     });
   }
@@ -1275,8 +1278,8 @@ function calculateFabricationSpace(
     const slats = Math.max(0, Math.floor((b.length + Math.max(0, b.slatSpacing)) / Math.max(0.1, b.slatWidth + Math.max(0, b.slatSpacing)))) * (b.centreRail ? 2 : 1);
     if (slats > 0) lines.push(makeLine("Bed support slats", slats, "piece(s)", 0, "processing", `${b.slatWidth}cm wide × ${b.slatThickness}mm thick; ${b.slatSpacing}cm clear spacing.`));
     if (!space.carcassMaterialId) warnings.push("Bed frame: select a suitable board or timber material in Default materials.");
-    // Historical KBX production-hardware entry: GH₵400 per set, four sets per bed.
-    lines.push(makeLine("Metal bed rail fasteners (four sets per bed)", 4, "set(s)", 400, "hardware", "Recovered KBX price: GH₵400 per set; four complete sets are allowed for one bed."));
+    // One catalogue pack contains four physical fasteners; GH₵400 is the pack price.
+    lines.push(makeLine("Metal bed rail fasteners (pack of 4 pieces)", 1, "pack of 4 pieces", 400, "hardware", "One complete pack of four physical fasteners per bed."));
     if (b.centreRail) lines.push(makeLine("Bed centre support legs", Math.max(1, b.supportLegs), "piece(s)", 0, "hardware", "Centre longitudinal rail selected; add leg price under Additional materials when required."));
     if (b.bedsideDrawers > 0) lines.push(makeLine("Bedside drawer rail pairs", b.bedsideDrawers, "pair(s)", 230, "hardware"));
     if (b.slatSpacing > 9) warnings.push("Bed slat gap exceeds 9cm. Check the mattress manufacturer's maximum permitted slat spacing before fabrication.");
@@ -1307,7 +1310,7 @@ function calculateFabricationSpace(
   if (glassPanels.length) {
     const glass = findGlassSheet(catalogue);
     const glassNesting = countSheets(glassPanels, 40, 240, 0, 0);
-    if (glassNesting.unplaceable.length) warnings.push(`${glassNesting.unplaceable.length} glass door panel(s) exceed the 40 × 240cm glass stock size. Check the glass supplier's stock format or revise the door dimensions.`);
+    if (glassNesting.unplaceable.length) warnings.push(`${glassNesting.unplaceable.length} glass panel(s) cannot be nested as a single uncut rectangle within 40 × 240cm stock, even after rotation. Confirm whether the supplier can provide a wider sheet or whether the design permits the panel to be split; do not price an impossible sheet yield.`);
     if (glassNesting.sheets > 0) {
       const glassSheetPrice = glass ? itemPrice(glass) : GLASS_SHEET_40_X_240_PRICE;
       lines.push(makeLine(
@@ -2001,10 +2004,8 @@ function calculateSpace(
 }
 
 /**
- * Keep every calculated item as its own quotation line.
- * The customer quotation is ordered by category, with materials first.
- * Commercial adjustments are also shown separately rather than hidden
- * inside a single cabinetry package amount.
+ * Build the customer-facing line schedule from calculated production lines.
+ * TV production is consolidated into a package; selected accessories remain visible.
  */
 function buildCustomerLines(
   sourceLines: CostLine[],
@@ -4014,7 +4015,7 @@ export default function PricingAndQuotationsPage() {
                 </div>
 
                 <div className="rounded-xl border bg-white p-5">
-                  <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">{activeSpace.name} – TV media wall planner</h2><p className="mt-1 text-sm text-neutral-600">Plan each console, tall unit, backdrop, fluted panel, floating shelf and stone worktop as a separate component. Material selection is split into carcass, door/front and back-panel boards.</p></div><button onClick={() => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: [...(space.tvComponents || []), { id: uid(), wallId: space.walls[0]?.id || "", name: "TV console", kind: "TV console", width: 180, height: 45, depth: 45, quantity: 1, divisions: 3, panelWidth: 16, panelLength: 305, panelUnitPrice: 95, hingesPerDoor: 2, drawers: 2, doors: 0, glassDoors: 0, shelves: 1, drawerRail: "undermount", doubleThickness: false, ledEnabled: false, ledLength: 0, materialId: space.carcassMaterialId, doorMaterialId: space.doorMaterialId, backMaterialId: space.backMaterialId }] }))} className="rounded-lg bg-red-800 px-4 py-2 text-sm font-semibold text-white">+ Add TV component</button></div>
+                  <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">{activeSpace.name} – TV media wall planner</h2><p className="mt-1 text-sm text-neutral-600">Plan each console, tall unit, backdrop, fluted panel, floating shelf and stone worktop as a separate component. Material selection is split into carcass, door/front and back-panel boards.</p></div><button onClick={() => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: [...(space.tvComponents || []), { id: uid(), wallId: space.walls[0]?.id || "", name: "TV console", kind: "TV console", width: 180, height: 45, depth: 45, quantity: 1, divisions: 3, panelWidth: 16, panelLength: 305, panelUnitPrice: 95, hingesPerDoor: 2, drawers: 2, doors: 0, glassDoors: 0, shelves: 1, drawerRail: "undermount", doubleThickness: false, ledEnabled: false, ledLength: 0, materialId: space.carcassMaterialId, doorMaterialId: space.doorMaterialId, backMaterialId: space.backMaterialId, colour: "" }] }))} className="rounded-lg bg-red-800 px-4 py-2 text-sm font-semibold text-white">+ Add TV component</button></div>
                 </div>
 
                 {(activeSpace.tvComponents || []).map((component, index) => {
@@ -4030,15 +4031,17 @@ export default function PricingAndQuotationsPage() {
                         <label><span className={labelClass}>Component name</span><input className={inputClass} value={component.name} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, name: e.target.value } : item) }))} /></label>
                         <label><span className={labelClass}>Component type</span><select className={inputClass} value={component.kind} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, kind: e.target.value as TvComponent["kind"] } : item) }))}>{["Tall unit", "TV console", "Backdrop", "Fluted panel", "Floating shelf", "Stone worktop"].map(value => <option key={value}>{value}</option>)}</select></label>
                         <label><span className={labelClass}>Assigned wall</span><select className={inputClass} value={component.wallId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, wallId: e.target.value } : item) }))}>{activeSpace.walls.map(wall => <option key={wall.id} value={wall.id}>{wall.name}</option>)}</select></label>
-                        {([ [isFloating ? "Shelf length (cm)" : "Width (cm)", "width"], ["Height (cm)", "height"], ["Depth / width (cm)", "depth"], ["Quantity", "quantity"] ] as const).map(([label, key]) => <label key={key}><span className={labelClass}>{label}</span><input className={inputClass} type="number" min="0" value={component[key]} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, [key]: Math.max(0, num(e.target.value)) } : item) }))} /></label>)}
+                        {([ [isFloating ? "Shelf length (cm)" : "Width (cm)", "width"], ["Height (cm)", "height"], ...(!isBackdrop ? [["Depth / width (cm)", "depth"] as const] : []), ["Quantity", "quantity"] ] as const).map(([label, key]) => <label key={key}><span className={labelClass}>{label}</span><input className={inputClass} type="number" min="0" value={component[key]} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, [key]: Math.max(0, num(e.target.value)) } : item) }))} /></label>)}
                         {isFluted && <><label><span className={labelClass}>Fluted panel width (cm)</span><input className={inputClass} type="number" min="1" value={component.panelWidth} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, panelWidth: num(e.target.value) } : item) }))} /></label><label><span className={labelClass}>Fluted panel length (cm)</span><input className={inputClass} type="number" min="1" value={component.panelLength} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, panelLength: num(e.target.value) } : item) }))} /></label><label><span className={labelClass}>Unit price per panel (GH₵)</span><input className={inputClass} type="number" min="0" value={component.panelUnitPrice} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, panelUnitPrice: num(e.target.value) } : item) }))} /></label></>}
                         {!isFloating && !isBackdrop && !isFluted && !isStone && <><label><span className={labelClass}>Internal divisions</span><input className={inputClass} type="number" min="0" value={component.divisions} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, divisions: num(e.target.value) } : item) }))} /></label><label><span className={labelClass}>Internal shelves</span><input className={inputClass} type="number" min="0" value={component.shelves} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, shelves: num(e.target.value) } : item) }))} /></label><label><span className={labelClass}>Drawers</span><input className={inputClass} type="number" min="0" value={component.drawers} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, drawers: num(e.target.value) } : item) }))} /></label><label><span className={labelClass}>Wooden doors</span><input className={inputClass} type="number" min="0" value={component.doors} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, doors: num(e.target.value) } : item) }))} /></label><label><span className={labelClass}>Glass doors</span><input className={inputClass} type="number" min="0" value={component.glassDoors} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, glassDoors: num(e.target.value) } : item) }))} /></label><label><span className={labelClass}>Hinges per door</span><input className={inputClass} type="number" min="0" value={component.hingesPerDoor} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, hingesPerDoor: num(e.target.value) } : item) }))} /></label><label><span className={labelClass}>Drawer rail type</span><select className={inputClass} value={component.drawerRail} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, drawerRail: e.target.value as DrawerRail } : item) }))}><option value="undermount">Undermount – GH₵230 / pair</option><option value="push">Push-to-open – GH₵60 / pair</option><option value="standard">Standard – GH₵50 / pair</option></select></label></>}
                       </div>
 
                       {!isFluted && !isStone && <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                        {!isFloating && <label><span className={labelClass}>Carcass board</span><select className={inputClass} value={component.materialId || activeSpace.carcassMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, materialId: e.target.value } : item) }))}><option value="">Select carcass board</option>{boardItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>}
+                        {isBackdrop && <label><span className={labelClass}>Backdrop Wood Panel</span><select className={inputClass} value={component.materialId || ""} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, materialId: e.target.value } : item) }))}><option value="">Select backdrop wood board</option>{boardItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>}
+                        {isBackdrop && <label><span className={labelClass}>Backdrop colour / finish</span><input className={inputClass} value={component.colour || ""} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, colour: e.target.value } : item) }))} placeholder="e.g. walnut, matte black" /></label>}
+                        {!isFloating && !isBackdrop && <label><span className={labelClass}>Carcass board</span><select className={inputClass} value={component.materialId || activeSpace.carcassMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, materialId: e.target.value } : item) }))}><option value="">Select carcass board</option>{boardItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>}
                         {!isFloating && !isBackdrop && <label><span className={labelClass}>Door / drawer-front board</span><select className={inputClass} value={component.doorMaterialId || activeSpace.doorMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, doorMaterialId: e.target.value } : item) }))}><option value="">Use default door board</option>{boardItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>}
-                        <label><span className={labelClass}>Back-panel board</span><select className={inputClass} value={component.backMaterialId || activeSpace.backMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, backMaterialId: e.target.value } : item) }))}><option value="">Select back-panel material</option>{backItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>
+                        {!isBackdrop && <label><span className={labelClass}>Back-panel board</span><select className={inputClass} value={component.backMaterialId || activeSpace.backMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, backMaterialId: e.target.value } : item) }))}><option value="">Select back-panel material</option>{backItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>}
                       </div>}
 
                       {isFloating && <div className="mt-4 rounded-lg border p-3"><label className="flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={component.doubleThickness} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, doubleThickness: e.target.checked } : item) }))} />Double-fluted 18mm shelf</label><p className="mt-2 text-xs text-neutral-600">{component.doubleThickness ? "36mm total thickness (2 × 18mm boards)." : "18mm total thickness (1 × 18mm board)."} Enter the shelf length and depth above; the cut list uses those exact dimensions.</p><label className="mt-3 block max-w-sm"><span className={labelClass}>Shelf board</span><select className={inputClass} value={component.materialId || activeSpace.carcassMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, materialId: e.target.value } : item) }))}><option value="">Select shelf board</option>{boardItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label></div>}
@@ -4108,10 +4111,10 @@ export default function PricingAndQuotationsPage() {
 
                 <div className="rounded-xl border bg-white p-5">
                   <h3 className="font-semibold">Bed frame fasteners and brackets</h3>
-                  <p className="mt-1 text-xs text-neutral-600">Metal bed rail fasteners are included automatically: four complete sets per bed at the saved KBX price of GH₵400 per set.</p>
+                  <p className="mt-1 text-xs text-neutral-600">One pack contains four physical fasteners and costs GH₵400. The estimator charges one pack per bed.</p>
                   <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                    <div className="rounded-lg border bg-neutral-50 p-3"><span className={labelClass}>Fastener sets</span><strong className="block text-lg">4 sets</strong><span className="text-xs text-neutral-500">Four-piece fixing allowance per bed</span></div>
-                    <div className="rounded-lg border bg-neutral-50 p-3"><span className={labelClass}>Fastener cost</span><strong className="block text-lg">{money(4 * 400)}</strong><span className="text-xs text-neutral-500">GH₵400 per set × 4 sets</span></div>
+                    <div className="rounded-lg border bg-neutral-50 p-3"><span className={labelClass}>Pack quantity</span><strong className="block text-lg">1 pack</strong><span className="text-xs text-neutral-500">4 physical pieces in the pack</span></div>
+                    <div className="rounded-lg border bg-neutral-50 p-3"><span className={labelClass}>Fastener cost</span><strong className="block text-lg">{money(400)}</strong><span className="text-xs text-neutral-500">GH₵400 per pack of four</span></div>
                   </div>
                 </div>
               </div>
