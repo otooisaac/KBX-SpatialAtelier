@@ -755,250 +755,150 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
   let page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
   let y = PAGE_HEIGHT - 121;
 
-  drawInfoBox(page, "Quotation reference", data.quotationNumber, MARGIN, y, 155, regular, bold);
-  drawInfoBox(page, "Issue date", data.issueDate, MARGIN + 165, y, 105, regular, bold);
-  drawInfoBox(page, "Project type", data.projectType, MARGIN + 280, y, CONTENT_WIDTH - 280, regular, bold);
-  y -= 46;
-  y = drawSectionHeading(page, "Client and project information", y, bold);
-  y = drawClientDetails(page, data, y, regular, bold);
-
-  y = drawSectionHeading(page, "Scope of work and deliverables", y, bold);
-  const scope = [
-    "Consultation and design brief",
-    "Site survey and measurements",
-    "Concept development and spatial planning",
-    "3D visualisation and technical drawings",
-    "Custom joinery and fabrication",
-    "Procurement and installation",
+  // Compact client/project information grid.
+  const infoGap = 8;
+  const infoWidth = (CONTENT_WIDTH - infoGap * 2) / 3;
+  const infoCards = [
+    ["PREPARED FOR", data.clientName || "Client"],
+    ["QUOTATION NO.", data.quotationNumber],
+    ["DATE", data.issueDate],
+    ["PROJECT", data.projectName || data.projectType],
+    ["LOCATION", data.projectLocation || "To be confirmed"],
+    ["CONTACT", data.clientPhone || data.clientEmail || "-"],
   ];
-  const scopeWidth = CONTENT_WIDTH / 3;
-  scope.forEach((item, index) => {
-    const column = index % 3;
-    const row = Math.floor(index / 3);
-    drawText(page, `- ${item}`, MARGIN + column * scopeWidth + 3, y - row * 12, regular, 6.5);
-  });
-  y -= 29;
-
-  if (data.spaces?.length) {
-    y = drawSectionHeading(page, "Project description by space", y, bold);
-    const descriptionFor = (projectType: string) => {
-      const type = projectType.toLowerCase();
-      if (type.includes("kitchen")) return "Custom kitchen cabinetry, storage planning, selected finishes, fabrication and installation.";
-      if (type.includes("wardrobe")) return "Custom wardrobe storage, internal fittings, doors, selected finishes, fabrication and installation.";
-      if (type.includes("tv")) return "Custom TV unit and media-wall joinery, decorative panels, selected accessories and installation.";
-      if (type.includes("bed")) return "Custom bed frame, headboard, bedside storage and selected wall finishes.";
-      if (type.includes("door")) return "Custom door leaf, selected door hardware, architraves and installation.";
-      return "Interior design, selected materials, supplied items and installation services.";
-    };
-    for (const space of data.spaces) {
-      const description = `${space.name} (${space.projectType}): ${descriptionFor(space.projectType)}`;
-      const wrapped = wrapText(description, regular, 6.8, CONTENT_WIDTH - 12);
-      const blockHeight = Math.max(18, wrapped.length * 9 + 6);
-      if (y - blockHeight < FOOTER_LIMIT) {
-        pageNumber += 1;
-        page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
-        y = PAGE_HEIGHT - 125;
-      }
-      page.drawRectangle({ x: MARGIN, y: y - blockHeight + 3, width: CONTENT_WIDTH, height: blockHeight, color: LIGHT, borderColor: BORDER, borderWidth: 0.35 });
-      drawText(page, `${space.name} - ${space.projectType}`, MARGIN + 7, y - 9, bold, 6.8, RED);
-      wrapped.forEach((line, index) => drawText(page, line, MARGIN + 7, y - 18 - index * 9, regular, 6.5));
-      y -= blockHeight + 4;
+  for (let row = 0; row < 2; row++) {
+    for (let col = 0; col < 3; col++) {
+      const [label, value] = infoCards[row * 3 + col];
+      const x = MARGIN + col * (infoWidth + infoGap);
+      page.drawRectangle({ x, y: y - 34, width: infoWidth, height: 34, color: LIGHT, borderColor: BORDER, borderWidth: 0.45 });
+      drawText(page, label, x + 7, y - 11, bold, 5.8, MUTED);
+      const clipped = wrapText(value, regular, 7.2, infoWidth - 14).slice(0, 1)[0];
+      drawText(page, clipped, x + 7, y - 25, regular, 7.2, DARK);
     }
-    y -= 5;
+    y -= 41;
   }
+  y -= 5;
 
-  // Customer PDFs use only customer-facing lines. Internal component costing
-  // is deliberately never used as a fallback in this document.
-  const quotationLines = data.lines.filter(
-    (line) => !["markup", "discount"].includes(line.group)
-  );
-
-  // The client sees one combined selling-price row for each project type.
-  // Materials, hardware, production, labour/installation, transport/delivery,
-  // other services and markup are absorbed into that single amount.
-  // Only fixed-price products/accessories remain separately itemised.
+  // Customer-facing lines: one combined row per project type; fixed items remain separate.
+  const quotationLines = data.lines.filter(line => !["markup", "discount"].includes(line.group));
   const fixedGroups = new Set(["accessory", "glass", "glass-profile", "worktop"]);
   const commercialGroups = new Set(["labour", "transport", "service", "markup", "discount"]);
-  const spacesForQuote = data.spaces || [];
+  const spaces = data.spaces || [];
   const fixedLines: KBXQuotationLine[] = [];
-  const projectTypeBases = new Map<string, number>();
+  const projectBases = new Map<string, number>();
 
-  for (const space of spacesForQuote) {
-    const spaceLines = space.lines || [];
-    for (const line of spaceLines) {
-      if (fixedGroups.has(line.group)) fixedLines.push(line);
-    }
-
-    const base = spaceLines
-      .filter((line) => !fixedGroups.has(line.group) && !commercialGroups.has(line.group))
+  for (const space of spaces) {
+    const lines = space.lines || [];
+    for (const line of lines) if (fixedGroups.has(line.group)) fixedLines.push(line);
+    const base = lines
+      .filter(line => !fixedGroups.has(line.group) && !commercialGroups.has(line.group))
       .reduce((sum, line) => sum + amountOf(line), 0);
-    projectTypeBases.set(
-      space.projectType,
-      (projectTypeBases.get(space.projectType) || 0) + base
-    );
+    projectBases.set(space.projectType, (projectBases.get(space.projectType) || 0) + base);
   }
-
-  if (!fixedLines.length) {
-    fixedLines.push(...quotationLines.filter((line) => fixedGroups.has(line.group)));
-  }
-
-  // Fallback for older quotation payloads that do not include per-space lines.
-  if (!projectTypeBases.size) {
-    const fallbackBase = quotationLines
-      .filter((line) => !fixedGroups.has(line.group) && !commercialGroups.has(line.group))
+  if (!fixedLines.length) fixedLines.push(...quotationLines.filter(line => fixedGroups.has(line.group)));
+  if (!projectBases.size) {
+    const fallback = quotationLines
+      .filter(line => !fixedGroups.has(line.group) && !commercialGroups.has(line.group))
       .reduce((sum, line) => sum + amountOf(line), 0);
-    if (fallbackBase > 0) projectTypeBases.set(data.projectType || "Project", fallbackBase);
+    if (fallback > 0) projectBases.set(data.projectType || "Project", fallback);
   }
 
-  const baseProjectWork = Array.from(projectTypeBases.values()).reduce((sum, value) => sum + value, 0);
-  const globalCommercial = ["labour", "transport", "service"].reduce(
-    (sum, group) => sum + groupTotal(quotationLines, group),
-    0
-  );
-  const projectMarkup = Math.max(
-    0,
-    Number(data.markup ?? groupTotal(data.internalLines ?? data.lines, "markup"))
-  );
-  const projectDiscount = Math.max(
-    0,
-    Number(data.discount ?? Math.abs(groupTotal(data.internalLines ?? data.lines, "discount")))
-  );
-  const fixedPriceTotal = fixedLines.reduce((sum, line) => sum + amountOf(line), 0);
+  const baseProjectWork = Array.from(projectBases.values()).reduce((sum, value) => sum + value, 0);
+  const globalCommercial = ["labour", "transport", "service"].reduce((sum, group) => sum + groupTotal(quotationLines, group), 0);
+  const projectMarkup = Math.max(0, Number(data.markup ?? groupTotal(data.internalLines ?? data.lines, "markup")));
+  const projectDiscount = Math.max(0, Number(data.discount ?? Math.abs(groupTotal(data.internalLines ?? data.lines, "discount"))));
+  const fixedTotal = fixedLines.reduce((sum, line) => sum + amountOf(line), 0) || Number(data.accessoryTotal || 0);
   const combinedProjectWork = baseProjectWork + globalCommercial + projectMarkup;
   const subtotalAfterDiscount = Math.max(0, combinedProjectWork - projectDiscount);
+  const grandTotal = subtotalAfterDiscount + fixedTotal;
 
-  const drawCustomerTableHeader = () => {
-    page.drawRectangle({ x: MARGIN, y: y - 17, width: CONTENT_WIDTH, height: 17, color: LIGHT });
-    drawText(page, "DESCRIPTION / SPECIFICATION", MARGIN + 29, y - 11, bold, 6.2, RED);
-    drawRight(page, "QTY", MARGIN + 323, y - 11, bold, 6.2, RED);
-    drawRight(page, "UNIT PRICE", MARGIN + 423, y - 11, bold, 6.2, RED);
-    drawRight(page, "TOTAL", PAGE_WIDTH - MARGIN - 5, y - 11, bold, 6.2, RED);
-    y -= 19;
+  y = drawSectionHeading(page, "Quotation", y, bold);
+  const colX = [MARGIN, MARGIN + 292, MARGIN + 352, MARGIN + 421];
+  const colRight = [MARGIN + 292, MARGIN + 352, MARGIN + 421, PAGE_WIDTH - MARGIN];
+  const drawGridHeader = () => {
+    page.drawRectangle({ x: MARGIN, y: y - 21, width: CONTENT_WIDTH, height: 21, color: DARK });
+    drawText(page, "DESCRIPTION", colX[0] + 9, y - 13.5, bold, 6.5, WHITE);
+    drawRight(page, "QTY", colRight[1] - 8, y - 13.5, bold, 6.5, WHITE);
+    drawRight(page, "UNIT PRICE", colRight[2] - 8, y - 13.5, bold, 6.5, WHITE);
+    drawRight(page, "TOTAL", colRight[3] - 8, y - 13.5, bold, 6.5, WHITE);
+    y -= 21;
+  };
+  drawGridHeader();
+
+  let rowIndex = 0;
+  const drawCompactRow = (description: string, quantity: number, unitPrice: number, total: number, strong = false) => {
+    const lines = wrapText(description, regular, 7.2, 270).slice(0, 2);
+    const height = Math.max(27, lines.length * 9 + 11);
+    if (y - height < FOOTER_LIMIT + 35) {
+      pageNumber += 1;
+      page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
+      y = PAGE_HEIGHT - 125;
+      drawGridHeader();
+    }
+    if (rowIndex % 2 === 0) page.drawRectangle({ x: MARGIN, y: y - height, width: CONTENT_WIDTH, height, color: LIGHT });
+    lines.forEach((line, i) => drawText(page, line, colX[0] + 9, y - 13 - i * 9, strong ? bold : regular, 7.2, strong ? DARK : TEXT));
+    drawRight(page, String(quantity), colRight[1] - 8, y - 13, regular, 7.2);
+    drawRight(page, money(unitPrice), colRight[2] - 8, y - 13, regular, 7.0);
+    drawRight(page, money(total), colRight[3] - 8, y - 13, strong ? bold : regular, 7.0);
+    page.drawLine({ start: { x: MARGIN, y: y - height }, end: { x: PAGE_WIDTH - MARGIN, y: y - height }, thickness: 0.35, color: BORDER });
+    y -= height;
+    rowIndex++;
   };
 
-  let customerRowNumber = 0;
-  const drawCustomerScheduleLine = (line: KBXQuotationLine) => {
-    if (y < 95) {
-      pageNumber += 1;
-      page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
-      y = PAGE_HEIGHT - 125;
-      drawCustomerTableHeader();
-    }
-    customerRowNumber += 1;
-    y = drawLineRow(page, line, customerRowNumber, y, regular, bold, { customer: true });
-  };
-
-  const projectTypes = Array.from(new Set(spacesForQuote.map((space) => space.projectType)));
-  if (!projectTypes.length && projectTypeBases.size) projectTypes.push(data.projectType || "Project");
-
-  y = drawSectionHeading(page, "Project cost schedule", y, bold);
-  drawCustomerTableHeader();
-
-  for (const projectType of projectTypes) {
-    const base = projectTypeBases.get(projectType) || 0;
-    const share = baseProjectWork > 0
-      ? base / baseProjectWork
-      : 1 / Math.max(1, projectTypeBases.size);
-    const projectCommercialShare = globalCommercial * share;
-    const projectMarkupShare = projectMarkup * share;
-    const combinedProjectTypePrice = base + projectCommercialShare + projectMarkupShare;
-
-    if (y < 125) {
-      pageNumber += 1;
-      page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
-      y = PAGE_HEIGHT - 125;
-    }
-
-    const projectDescription = `(${projectType}) Materials, hardware, production, installation and delivery`;
-    drawCustomerScheduleLine({
-      id: `combined-project-${projectType}`,
-      description: projectDescription,
-      quantity: 1,
-      unit: "project",
-      unitPrice: combinedProjectTypePrice,
-      group: "production",
-    });
+  const projectTypes = Array.from(projectBases.keys());
+  for (const type of projectTypes) {
+    const base = projectBases.get(type) || 0;
+    const share = baseProjectWork > 0 ? base / baseProjectWork : 1 / Math.max(1, projectBases.size);
+    const amount = base + (globalCommercial + projectMarkup) * share;
+    drawCompactRow(`(${type}) Materials, hardware, production, installation and delivery`, 1, amount, amount, true);
+  }
+  for (const line of fixedLines) {
+    drawCompactRow(line.description, line.quantity, line.unitPrice, amountOf(line));
   }
 
-  if (fixedLines.length) {
-    if (y < 125) {
-      pageNumber += 1;
-      page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
-      y = PAGE_HEIGHT - 125;
-    }
-    y = drawGroupHeading(page, "FIXED-PRICE PRODUCTS AND SELECTED ACCESSORIES", y, bold);
-    drawCustomerTableHeader();
-    for (const line of fixedLines) drawCustomerScheduleLine(line);
-  }
-
-  const accessoryTotal = fixedPriceTotal || Number(data.accessoryTotal || 0);
-  const discountTotal = projectDiscount;
-  const grandTotal = subtotalAfterDiscount + accessoryTotal;
-
-  const discountLine = (data.internalLines ?? data.lines).find((line) => line.group === "discount");
-  const discountDescription = discountLine?.description?.match(/\d+(?:\.\d+)?\s*%/)?.[0];
-  const summaryRows: Array<[string, number, boolean?]> = [
-    ["Total materials, hardware, production, installation and delivery (including markup)", combinedProjectWork, true],
-    ...(discountTotal ? [[discountDescription ? `Discount ${discountDescription}` : "Discount", discountTotal, false] as [string, number, boolean?]] : []),
-    ["Subtotal after discount", subtotalAfterDiscount, true],
-    ...(accessoryTotal ? [["Total accessories and fixed-price products", accessoryTotal, false] as [string, number, boolean?]] : []),
+  // A compact two-column totals grid, with only client-relevant figures.
+  const summaryRows: Array<[string, number, boolean]> = [
+    ["PROJECT WORK", combinedProjectWork, false],
+    ["DISCOUNT", projectDiscount, false],
+    ["SUBTOTAL", subtotalAfterDiscount, false],
+    ["FIXED ITEMS", fixedTotal, false],
   ];
-
-  const summaryHeight = summaryRows.length * 14 + 45;
-  if (y - summaryHeight < FOOTER_LIMIT) {
+  const summaryHeight = 4 * 27 + 12;
+  if (y - summaryHeight - 44 < FOOTER_LIMIT) {
     pageNumber += 1;
     page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
     y = PAGE_HEIGHT - 125;
   }
-  y -= 8;
-  y = drawSectionHeading(page, "Quotation summary", y, bold);
-  for (const [label, amount, strong] of summaryRows) {
-    y = drawTotalsRow(
-      page,
-      label,
-      amount,
-      y,
-      regular,
-      bold,
-      { strong, negative: label.toLowerCase().includes("discount") }
-    );
-  }
-  y = drawFinalTotal(page, grandTotal, y - 2, bold);
+  y -= 18;
+  const summaryX = MARGIN + 220;
+  const summaryW = CONTENT_WIDTH - 220;
+  summaryRows.forEach(([label, amount], index) => {
+    const rowY = y - index * 25;
+    page.drawRectangle({ x: summaryX, y: rowY - 18, width: summaryW, height: 23, color: index % 2 === 0 ? LIGHT : WHITE, borderColor: BORDER, borderWidth: 0.35 });
+    drawText(page, label, summaryX + 8, rowY - 9, bold, 6.5, MUTED);
+    drawRight(page, money(amount), summaryX + summaryW - 8, rowY - 9, regular, 7.2, DARK);
+  });
+  const totalY = y - summaryRows.length * 25 - 5;
+  page.drawRectangle({ x: summaryX, y: totalY - 27, width: summaryW, height: 30, color: RED });
+  drawText(page, "GRAND TOTAL", summaryX + 8, totalY - 16, bold, 7.5, WHITE);
+  drawRight(page, money(grandTotal), summaryX + summaryW - 8, totalY - 16, bold, 9, WHITE);
+  y = totalY - 43;
 
-  if (y < 175) {
+  // Keep only essential commercial information; avoid lengthy explanatory copy.
+  if (y < 105) {
     pageNumber += 1;
     page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
     y = PAGE_HEIGHT - 125;
   }
-  y -= 2;
-  y = drawPaymentTerms(page, y, regular, bold);
-
-  if (y < 90) {
-    pageNumber += 1;
-    page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
-    y = PAGE_HEIGHT - 125;
-  }
-  y = drawSectionHeading(page, "Project notes and schedule", y, bold);
-  const noteText = data.notes || "All dimensions and material specifications are subject to final site verification.";
-  const noteLines = wrapText(noteText, regular, 7.2, CONTENT_WIDTH - 8).slice(0, 9);
-  noteLines.forEach((line, index) => drawText(page, line, MARGIN + 4, y - index * 10, regular, 7.2));
-  y -= noteLines.length * 10 + 13;
-  drawText(page, `PROJECT COMMENCEMENT: ${data.commencement || "To be agreed"}`, MARGIN, y, regular, 7.2);
-  y -= 13;
-  drawText(page, `PROJECT DURATION: ${data.duration || "To be confirmed"}`, MARGIN, y, regular, 7.2);
-  y -= 29;
-
-  if (y < 75) {
-    pageNumber += 1;
-    page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
-    y = PAGE_HEIGHT - 125;
-  }
-  page.drawLine({ start: { x: MARGIN, y }, end: { x: MARGIN + 220, y }, thickness: 0.7, color: DARK });
-  page.drawLine({ start: { x: PAGE_WIDTH - MARGIN - 220, y }, end: { x: PAGE_WIDTH - MARGIN, y }, thickness: 0.7, color: DARK });
-  drawText(page, "CLIENT ACCEPTANCE", MARGIN, y - 12, bold, 6.8, RED);
-  drawText(page, "KBX SPATIAL ATELIER", PAGE_WIDTH - MARGIN - 220, y - 12, bold, 6.8, RED);
-  drawText(page, "Name / Signature / Date", MARGIN, y - 24, regular, 6.5, MUTED);
-  drawText(page, "Authorised representative", PAGE_WIDTH - MARGIN - 220, y - 24, regular, 6.5, MUTED);
+  const terms = "Payment: 70% deposit to commence | 30% balance during installation.";
+  drawText(page, terms, MARGIN, y, regular, 7, MUTED);
+  y -= 28;
+  page.drawLine({ start: { x: MARGIN, y }, end: { x: MARGIN + 205, y }, thickness: 0.7, color: BORDER });
+  page.drawLine({ start: { x: PAGE_WIDTH - MARGIN - 205, y }, end: { x: PAGE_WIDTH - MARGIN, y }, thickness: 0.7, color: BORDER });
+  drawText(page, "CLIENT ACCEPTANCE", MARGIN, y - 12, bold, 6.5, RED);
+  drawText(page, "KBX SPATIAL ATELIER", PAGE_WIDTH - MARGIN - 205, y - 12, bold, 6.5, RED);
+  drawText(page, "Name / Signature / Date", MARGIN, y - 24, regular, 6.2, MUTED);
+  drawText(page, "Authorised representative", PAGE_WIDTH - MARGIN - 205, y - 24, regular, 6.2, MUTED);
 
   const bytes = await pdf.save();
   return {
