@@ -750,6 +750,7 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
 
   const regular = await pdf.embedFont(StandardFonts.Helvetica);
   const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const italic = await pdf.embedFont(StandardFonts.HelveticaOblique);
   const logo = await embedBrandLogo(pdf);
   let pageNumber = 1;
   let page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
@@ -786,8 +787,12 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
   const spaces = data.spaces || [];
   const fixedLines: KBXQuotationLine[] = [];
   const projectBases = new Map<string, number>();
+  const projectSpaces = new Map<string, KBXQuotationSpace[]>();
 
   for (const space of spaces) {
+    const existingSpaces = projectSpaces.get(space.projectType) || [];
+    existingSpaces.push(space);
+    projectSpaces.set(space.projectType, existingSpaces);
     const lines = space.lines || [];
     for (const line of lines) if (fixedGroups.has(line.group)) fixedLines.push(line);
     const base = lines
@@ -826,9 +831,10 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
   drawGridHeader();
 
   let rowIndex = 0;
-  const drawCompactRow = (description: string, quantity: number, unitPrice: number, total: number, strong = false) => {
-    const lines = wrapText(description, regular, 7.2, 270).slice(0, 2);
-    const height = Math.max(27, lines.length * 9 + 11);
+  const drawCompactRow = (description: string, quantity: number, unitPrice: number, total: number, strong = false, projectType?: string, brief?: string) => {
+    const lines = wrapText(description, regular, 7.2, 270).slice(0, 1);
+    const briefLines = brief ? wrapText(brief, italic, 6.7, 270).slice(0, 2) : [];
+    const height = Math.max(27, 13 + briefLines.length * 8 + 9);
     if (y - height < FOOTER_LIMIT + 35) {
       pageNumber += 1;
       page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
@@ -836,7 +842,15 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
       drawGridHeader();
     }
     if (rowIndex % 2 === 0) page.drawRectangle({ x: MARGIN, y: y - height, width: CONTENT_WIDTH, height, color: LIGHT });
-    lines.forEach((line, i) => drawText(page, line, colX[0] + 9, y - 13 - i * 9, strong ? bold : regular, 7.2, strong ? DARK : TEXT));
+    if (projectType) {
+      const prefix = `[${projectType.toUpperCase()}]`;
+      drawText(page, prefix, colX[0] + 9, y - 13, bold, 7.2, RED);
+      const prefixWidth = bold.widthOfTextAtSize(safeText(prefix), 7.2) + 5;
+      drawText(page, "Materials, hardware, production, installation and delivery", colX[0] + 9 + prefixWidth, y - 13, bold, 7.0, DARK);
+    } else {
+      lines.forEach((line, i) => drawText(page, line, colX[0] + 9, y - 13 - i * 9, strong ? bold : regular, 7.2, strong ? DARK : TEXT));
+    }
+    briefLines.forEach((line, i) => drawText(page, line, colX[0] + 9, y - 23 - i * 8, italic, 6.7, MUTED));
     drawRight(page, String(quantity), colRight[1] - 8, y - 13, regular, 7.2);
     drawRight(page, money(unitPrice), colRight[2] - 8, y - 13, regular, 7.0);
     drawRight(page, money(total), colRight[3] - 8, y - 13, strong ? bold : regular, 7.0);
@@ -845,12 +859,37 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
     rowIndex++;
   };
 
+  const makeSpaceBrief = (type: string, matchingSpaces: KBXQuotationSpace[]) => {
+    const source = matchingSpaces
+      .flatMap(space => [space.name, space.notes, ...(space.lines || []).map(line => line.description)])
+      .filter(Boolean)
+      .join(" | ")
+      .toLowerCase();
+    const features: string[] = [];
+    const add = (test: RegExp, label: string) => { if (test.test(source) && !features.includes(label)) features.push(label); };
+    add(/turkish/, "Turkish wood materials");
+    add(/german/, "German wood materials");
+    add(/gola/, "Gola profile");
+    add(/glass/, "glass elements");
+    add(/led/, "LED lighting");
+    add(/island/, "an island");
+    add(/handle/, "selected handle detailing");
+    add(/drawer/, "drawer storage");
+    add(/wardrobe|hanging/, "wardrobe storage");
+    add(/floating shelf|shelf/, "shelving");
+    add(/tv unit|television/, "a TV feature unit");
+    const typeName = type.toLowerCase();
+    if (!features.length) return `Custom ${typeName} designed around the specified space and components.`;
+    return `A custom ${typeName} featuring ${features.join(", ")}.`;
+  };
+
   const projectTypes = Array.from(projectBases.keys());
   for (const type of projectTypes) {
     const base = projectBases.get(type) || 0;
     const share = baseProjectWork > 0 ? base / baseProjectWork : 1 / Math.max(1, projectBases.size);
     const amount = base + (globalCommercial + projectMarkup) * share;
-    drawCompactRow(`(${type}) Materials, hardware, production, installation and delivery`, 1, amount, amount, true);
+    const matchingSpaces = projectSpaces.get(type) || [];
+    drawCompactRow("", 1, amount, amount, true, type, makeSpaceBrief(type, matchingSpaces));
   }
   for (const line of fixedLines) {
     drawCompactRow(line.description, line.quantity, line.unitPrice, amountOf(line));
