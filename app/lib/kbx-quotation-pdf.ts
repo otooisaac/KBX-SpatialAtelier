@@ -720,12 +720,12 @@ export async function generateInternalCostingPdf(data: KBXQuotationData): Promis
   y = drawSectionHeading(page, "Cost and quotation summary", y, bold);
   y = drawTotalsRow(page, "Materials, hardware, processing, worktops and glass", itemSubtotal, y, regular, bold);
   if (markup) y = drawTotalsRow(page, "Markup on project work", markup, y, regular, bold);
-  y = drawTotalsRow(page, "Project subtotal before discount", subtotal, y, regular, bold, { strong: true });
-  if (discount) y = drawTotalsRow(page, "Discount on project work", discount, y, regular, bold, { negative: true });
-  if (accessoryTotal) y = drawTotalsRow(page, "Fixed-price accessories (after discount)", accessoryTotal, y, regular, bold);
   if (labourTotal) y = drawTotalsRow(page, "Labour and installation", labourTotal, y, regular, bold);
   if (transportTotal) y = drawTotalsRow(page, "Transport", transportTotal, y, regular, bold);
   if (serviceTotal) y = drawTotalsRow(page, "Other services", serviceTotal, y, regular, bold);
+  y = drawTotalsRow(page, "Project subtotal before discount", subtotal, y, regular, bold, { strong: true });
+  if (discount) y = drawTotalsRow(page, "Discount on project work", discount, y, regular, bold, { negative: true });
+  if (accessoryTotal) y = drawTotalsRow(page, "Fixed-price accessories (after discount)", accessoryTotal, y, regular, bold);
   y = drawFinalTotal(page, grandTotal, y, bold);
 
   if (y < 95) {
@@ -880,69 +880,100 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
     }
   };
 
-  // Customer-facing pricing: one combined work amount per project type.
-  // Fixed-price products are listed separately and never included in the discount base.
+  // Customer-facing schedule: item descriptions and specifications are shown
+  // inline with quantity, unit price and total. Fixed-price products remain separate.
   const fixedGroups = new Set(["accessory", "glass", "glass-profile", "worktop"]);
   const spacesForQuote = data.spaces || [];
-  const projectTypeBases = new Map<string, number>();
   const fixedLines: KBXQuotationLine[] = [];
+  const projectTypeBases = new Map<string, number>();
   for (const space of spacesForQuote) {
     for (const line of (space.lines || [])) {
       if (fixedGroups.has(line.group)) fixedLines.push(line);
     }
     const base = (space.lines || [])
       .filter((line) => !fixedGroups.has(line.group) && !["markup", "discount"].includes(line.group))
-      .reduce((sum, line) => sum + Number(line.quantity || 0) * Number(line.unitPrice || 0), 0);
+      .reduce((sum, line) => sum + amountOf(line), 0);
     projectTypeBases.set(space.projectType, (projectTypeBases.get(space.projectType) || 0) + base);
   }
-  // Keep fixed-price products from the aggregate quotation lines if older data has no per-space lines.
   if (!fixedLines.length) fixedLines.push(...quotationLines.filter(line => fixedGroups.has(line.group)));
+
   const baseProjectWork = Array.from(projectTypeBases.values()).reduce((sum, value) => sum + value, 0);
   const globalCommercial = ["labour", "transport", "service"].reduce((sum, group) => sum + groupTotal(quotationLines, group), 0);
   const projectMarkup = Math.max(0, Number(data.markup || 0));
-  const projectWorkBeforeDiscount = baseProjectWork + globalCommercial + projectMarkup;
   const projectDiscount = Math.max(0, Number(data.discount || 0));
-  const fixedPriceTotal = fixedLines.reduce((sum, line) => sum + Number(line.quantity || 0) * Number(line.unitPrice || 0), 0);
+  const fixedPriceTotal = fixedLines.reduce((sum, line) => sum + amountOf(line), 0);
+  const combinedProjectWork = baseProjectWork + globalCommercial + projectMarkup;
 
-  if (projectTypeBases.size) {
-    y = drawSectionHeading(page, "Project work by project type", y, bold);
-    projectTypeBases.forEach((base, projectType) => {
-      const share = baseProjectWork > 0 ? base / baseProjectWork : 0;
-      const combined = base + (globalCommercial + projectMarkup) * share;
-      if (y < 85) {
-        pageNumber += 1;
-        page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
-        y = PAGE_HEIGHT - 125;
-      }
-      y = drawTotalsRow(page, projectType, combined, y, regular, bold, { strong: true });
-    });
-  }
-  if (fixedLines.length) {
-    if (y < 110) {
+  const drawCustomerTableHeader = () => {
+    page.drawRectangle({ x: MARGIN, y: y - 17, width: CONTENT_WIDTH, height: 17, color: LIGHT });
+    drawText(page, "DESCRIPTION / SPECIFICATION", MARGIN + 29, y - 11, bold, 6.2, RED);
+    drawRight(page, "QTY", MARGIN + 323, y - 11, bold, 6.2, RED);
+    drawRight(page, "UNIT PRICE", MARGIN + 423, y - 11, bold, 6.2, RED);
+    drawRight(page, "TOTAL", PAGE_WIDTH - MARGIN - 5, y - 11, bold, 6.2, RED);
+    y -= 19;
+  };
+
+  let customerRowNumber = 0;
+  const drawCustomerScheduleLine = (line: KBXQuotationLine) => {
+    if (y < 95) {
       pageNumber += 1;
       page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
       y = PAGE_HEIGHT - 125;
+      drawHeader();
+      drawCustomerTableHeader();
     }
-    y = drawSectionHeading(page, "Fixed-price products and selected accessories", y, bold);
-    for (const line of fixedLines) {
-      const amount = Number(line.quantity || 0) * Number(line.unitPrice || 0);
-      y = drawTotalsRow(page, line.description, amount, y, regular, bold);
-      if (y < 80) {
-        pageNumber += 1;
-        page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
-        y = PAGE_HEIGHT - 125;
+    customerRowNumber += 1;
+    y = drawLineRow(page, line, customerRowNumber, y, regular, bold, { customer: true });
+  };
+
+  const projectTypes = Array.from(new Set(spacesForQuote.map(space => space.projectType)));
+  for (const projectType of projectTypes) {
+    const projectSpaces = spacesForQuote.filter(space => space.projectType === projectType);
+    const base = projectTypeBases.get(projectType) || 0;
+    const share = baseProjectWork > 0 ? base / baseProjectWork : 0;
+    if (y < 125) {
+      pageNumber += 1;
+      page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
+      y = PAGE_HEIGHT - 125;
+      drawHeader();
+    }
+    y = drawGroupHeading(page, projectType.toUpperCase(), y, bold);
+    drawCustomerTableHeader();
+    for (const space of projectSpaces) {
+      for (const line of (space.lines || [])) {
+        if (!fixedGroups.has(line.group)) drawCustomerScheduleLine(line);
       }
     }
+    const labourShare = groupTotal(quotationLines, "labour") * share;
+    const transportShare = groupTotal(quotationLines, "transport") * share;
+    const serviceShare = groupTotal(quotationLines, "service") * share;
+    const markupShare = projectMarkup * share;
+    if (labourShare > 0) drawCustomerScheduleLine({ id: `labour-${projectType}`, description: "Installation and labour", quantity: 1, unit: "project", unitPrice: labourShare, group: "labour" });
+    if (transportShare > 0) drawCustomerScheduleLine({ id: `delivery-${projectType}`, description: "Delivery and transport", quantity: 1, unit: "project", unitPrice: transportShare, group: "transport" });
+    if (serviceShare > 0) drawCustomerScheduleLine({ id: `service-${projectType}`, description: "Other project services", quantity: 1, unit: "project", unitPrice: serviceShare, group: "service" });
+    // Markup is included in the project work amount but never disclosed as a separate charge.
+    if (markupShare > 0) drawCustomerScheduleLine({ id: `production-${projectType}`, description: "Production and fabrication", quantity: 1, unit: "project", unitPrice: markupShare, group: "production" });
+    y = drawTotalsRow(page, `${projectType} project work total`, base + labourShare + transportShare + serviceShare + markupShare, y, regular, bold, { strong: true });
   }
 
-  const totalFor = (group: string) => groupTotal(quotationLines, group);
-  const mainProjectSubtotal = baseProjectWork + globalCommercial + projectMarkup;
+  if (fixedLines.length) {
+    if (y < 125) {
+      pageNumber += 1;
+      page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
+      y = PAGE_HEIGHT - 125;
+      drawHeader();
+    }
+    y = drawGroupHeading(page, "FIXED-PRICE PRODUCTS AND SELECTED ACCESSORIES", y, bold);
+    drawCustomerTableHeader();
+    for (const line of fixedLines) drawCustomerScheduleLine(line);
+  }
+
   const accessoryTotal = fixedPriceTotal;
   const discountTotal = projectDiscount;
-  const grandTotal = mainProjectSubtotal - discountTotal + accessoryTotal;
+  const grandTotal = combinedProjectWork - discountTotal + accessoryTotal;
 
   const summaryRows: Array<[string, number, boolean?]> = [
-    ["Combined project work", mainProjectSubtotal, true],
+    ["Combined project work", combinedProjectWork, true],
     ...(discountTotal ? [["Discount on project work", discountTotal, false] as [string, number, boolean?]] : []),
     ...(accessoryTotal ? [["Fixed-price products and selected accessories", accessoryTotal, false] as [string, number, boolean?]] : []),
   ];

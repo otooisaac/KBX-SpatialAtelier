@@ -1327,7 +1327,7 @@ function calculateFabricationSpace(
 
   if (space.projectType === "Bed") {
     const b = space.bed;
-    if (!space.carcassMaterialId) warnings.push("Bed frame: select a suitable board or timber material in Default materials.");
+    if (!(b.frameMaterialId || space.carcassMaterialId)) warnings.push("Bed frame: select a suitable board or timber material in Bed frame board type or Default materials.");
     // One catalogue pack contains four physical fasteners; GH₵400 is the pack price.
     lines.push(makeLine("Metal bed rail fasteners (pack of 4 pieces)", 1, "pack of 4 pieces", 400, "hardware", "One complete pack of four physical fasteners per bed."));
     if (b.centreRail && b.supportLegs > 0) lines.push(makeLine("Slats centre support legs (set of 4)", Math.ceil(b.supportLegs / 4), "set(s)", 300, "hardware", `${b.supportLegs} centre support leg(s) requested; supplied and priced in sets of four.`));
