@@ -860,26 +860,37 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
   };
 
   const makeSpaceBrief = (type: string, matchingSpaces: KBXQuotationSpace[]) => {
-    const source = matchingSpaces
-      .flatMap(space => [space.name, space.notes, ...(space.lines || []).map(line => line.description)])
+    // Build the brief only from this project's selected client-facing component
+    // lines. Do not inspect the space name or free-text notes: those may contain
+    // unselected features and can incorrectly add them to the customer PDF.
+    const selectedComponentLines = matchingSpaces.flatMap(space =>
+      (space.lines || []).filter(line => Number(line.quantity || 0) > 0)
+    );
+    const source = selectedComponentLines
+      .map(line => line.description)
       .filter(Boolean)
       .join(" | ")
       .toLowerCase();
+
     const features: string[] = [];
-    const add = (test: RegExp, label: string) => { if (test.test(source) && !features.includes(label)) features.push(label); };
+    const add = (test: RegExp, label: string) => {
+      if (test.test(source) && !features.includes(label)) features.push(label);
+    };
+
     add(/turkish/, "Turkish wood materials");
     add(/german/, "German wood materials");
-    add(/gola/, "Gola profile");
+    add(/gola/, "Gola profile detailing");
     add(/glass/, "glass elements");
-    add(/led/, "LED lighting");
+    add(/\bled\b|led light/, "LED lighting");
     add(/island/, "an island");
-    add(/handle/, "selected handle detailing");
+    add(/handle/, "handle detailing");
     add(/drawer/, "drawer storage");
-    add(/wardrobe|hanging/, "wardrobe storage");
-    add(/floating shelf|shelf/, "shelving");
+    add(/hanging/, "hanging storage");
+    add(/floating shelf|shelving|\bshelf\b/, "shelving");
     add(/tv unit|television/, "a TV feature unit");
+
     const typeName = type.toLowerCase();
-    if (!features.length) return `Custom ${typeName} designed around the specified space and components.`;
+    if (!features.length) return `Custom ${typeName} designed around the selected components.`;
     return `A custom ${typeName} featuring ${features.join(", ")}.`;
   };
 
