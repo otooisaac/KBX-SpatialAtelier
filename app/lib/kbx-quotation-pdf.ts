@@ -664,41 +664,8 @@ export async function generateInternalCostingPdf(data: KBXQuotationData): Promis
       if (spaceAccessories > 0) y = drawTotalsRow(page, `${space.name} - individual accessories`, spaceAccessories, y, regular, bold);
       y = drawTotalsRow(page, `${space.name} - space cost before commercial adjustments`, spaceMaterials + spaceFabrication + spaceAccessories, y, regular, bold, { strong: true });
 
-      if (space.cutList?.length) {
-        ensureRoom(42);
-        y -= 4;
-        y = drawGroupHeading(page, `${space.name} - PANEL CUTTING SCHEDULE`, y, bold);
-        const cutColumns = [
-          { x: MARGIN, width: 24, label: "NO." },
-          { x: MARGIN + 24, width: 173, label: "PANEL / COMPONENT" },
-          { x: MARGIN + 197, width: 135, label: "BOARD / THICKNESS" },
-          { x: MARGIN + 332, width: 82, label: "CUT SIZE (cm)" },
-          { x: MARGIN + 414, width: 44, label: "QTY", align: "right" as const },
-          { x: MARGIN + 458, width: CONTENT_WIDTH - 458, label: "FINISH" },
-        ];
-        const drawCutHeader = () => { y = drawTableHeader(page, y, bold, cutColumns); };
-        drawCutHeader();
-        let cutIndex = 0;
-        for (const panel of space.cutList) {
-          const rowHeight = 22;
-          if (y - rowHeight < FOOTER_LIMIT) {
-            pageNumber += 1;
-            page = createPage(pdf, regular, bold, "Internal Project Costing", pageNumber, logo);
-            y = PAGE_HEIGHT - 125;
-            y = drawGroupHeading(page, `${space.name} - PANEL CUTTING SCHEDULE (CONTINUED)`, y, bold);
-            drawCutHeader();
-          }
-          cutIndex += 1;
-          if (cutIndex % 2 === 0) page.drawRectangle({ x: MARGIN, y: y - rowHeight, width: CONTENT_WIDTH, height: rowHeight, color: LIGHT });
-          drawText(page, String(cutIndex).padStart(2, "0"), MARGIN + 5, y - 14, regular, 6.5);
-          wrapText(panel.component, regular, 6.3, 163).slice(0, 2).forEach((line, index) => drawText(page, line, MARGIN + 29, y - 10 - index * 8, regular, 6.3));
-          wrapText(`${panel.material}${panel.thickness ? ` (${panel.thickness})` : ""}`, regular, 6.2, 125).slice(0, 2).forEach((line, index) => drawText(page, line, MARGIN + 202, y - 10 - index * 8, regular, 6.2));
-          drawText(page, panel.dimensions, MARGIN + 337, y - 14, regular, 6.2);
-          drawRight(page, String(panel.quantity), MARGIN + 454, y - 14, regular, 6.5);
-          drawText(page, panel.colour || "-", MARGIN + 461, y - 14, regular, 5.8, MUTED);
-          y -= rowHeight;
-        }
-      }
+      // Panel cutting schedule intentionally omitted from the internal PDF.
+      // The estimator website cut list and sheet nesting remain unchanged.
 
       if (space.notes) {
         const noteHeight = 22 + Math.min(
@@ -913,54 +880,71 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
     }
   };
 
-  // Present each construction as its own project-type section, with its own
-  // materials, hardware, processing and accessory categories.
-  if (data.spaces?.length) {
-    for (const space of data.spaces) {
-      const projectLines = (space.lines || []).filter(
-        (line) => !["markup", "discount", "labour", "transport", "service"].includes(line.group)
-      );
-      if (!projectLines.length) continue;
-      if (y < 115) {
+  // Customer-facing pricing: one combined work amount per project type.
+  // Fixed-price products are listed separately and never included in the discount base.
+  const fixedGroups = new Set(["accessory", "glass", "glass-profile", "worktop"]);
+  const spacesForQuote = data.spaces || [];
+  const projectTypeBases = new Map<string, number>();
+  const fixedLines: KBXQuotationLine[] = [];
+  for (const space of spacesForQuote) {
+    for (const line of (space.lines || [])) {
+      if (fixedGroups.has(line.group)) fixedLines.push(line);
+    }
+    const base = (space.lines || [])
+      .filter((line) => !fixedGroups.has(line.group) && !["markup", "discount"].includes(line.group))
+      .reduce((sum, line) => sum + Number(line.quantity || 0) * Number(line.unitPrice || 0), 0);
+    projectTypeBases.set(space.projectType, (projectTypeBases.get(space.projectType) || 0) + base);
+  }
+  // Keep fixed-price products from the aggregate quotation lines if older data has no per-space lines.
+  if (!fixedLines.length) fixedLines.push(...quotationLines.filter(line => fixedGroups.has(line.group)));
+  const baseProjectWork = Array.from(projectTypeBases.values()).reduce((sum, value) => sum + value, 0);
+  const globalCommercial = ["labour", "transport", "service"].reduce((sum, group) => sum + groupTotal(quotationLines, group), 0);
+  const projectMarkup = Math.max(0, Number(data.markup || 0));
+  const projectWorkBeforeDiscount = baseProjectWork + globalCommercial + projectMarkup;
+  const projectDiscount = Math.max(0, Number(data.discount || 0));
+  const fixedPriceTotal = fixedLines.reduce((sum, line) => sum + Number(line.quantity || 0) * Number(line.unitPrice || 0), 0);
+
+  if (projectTypeBases.size) {
+    y = drawSectionHeading(page, "Project work by project type", y, bold);
+    projectTypeBases.forEach((base, projectType) => {
+      const share = baseProjectWork > 0 ? base / baseProjectWork : 0;
+      const combined = base + (globalCommercial + projectMarkup) * share;
+      if (y < 85) {
         pageNumber += 1;
         page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
         y = PAGE_HEIGHT - 125;
       }
-      y = drawGroupHeading(page, `${space.projectType.toUpperCase()} - ${space.name.toUpperCase()}`, y, bold);
-      drawAllCustomerGroups(projectLines);
+      y = drawTotalsRow(page, projectType, combined, y, regular, bold, { strong: true });
+    });
+  }
+  if (fixedLines.length) {
+    if (y < 110) {
+      pageNumber += 1;
+      page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
+      y = PAGE_HEIGHT - 125;
     }
-    const commercialLines = quotationLines.filter((line) =>
-      ["labour", "transport", "service"].includes(line.group)
-    );
-    if (commercialLines.length) drawAllCustomerGroups(commercialLines);
-  } else {
-    drawAllCustomerGroups(quotationLines);
+    y = drawSectionHeading(page, "Fixed-price products and selected accessories", y, bold);
+    for (const line of fixedLines) {
+      const amount = Number(line.quantity || 0) * Number(line.unitPrice || 0);
+      y = drawTotalsRow(page, line.description, amount, y, regular, bold);
+      if (y < 80) {
+        pageNumber += 1;
+        page = createPage(pdf, regular, bold, "Project Quotation", pageNumber, logo);
+        y = PAGE_HEIGHT - 125;
+      }
+    }
   }
 
   const totalFor = (group: string) => groupTotal(quotationLines, group);
-  const mainProjectSubtotal = ["production", "materials", "hardware", "processing", "worktop", "glass", "glass-profile"]
-    .reduce((sum, group) => sum + totalFor(group), 0);
-  const accessoryTotal = Number(data.accessoryTotal ?? totalFor("accessory"));
-  const labourTotal = totalFor("labour");
-  const transportTotal = totalFor("transport");
-  const serviceTotal = totalFor("service");
-  const markupTotal = Math.max(0, Number(data.markup || 0));
-  const discountTotal = Math.max(0, Number(data.discount || 0));
-  const subtotalBeforeDiscount = mainProjectSubtotal + markupTotal;
-  const grandTotal = Number(data.grandTotal ?? (
-    subtotalBeforeDiscount - discountTotal + accessoryTotal + labourTotal + transportTotal + serviceTotal
-  ));
+  const mainProjectSubtotal = baseProjectWork + globalCommercial + projectMarkup;
+  const accessoryTotal = fixedPriceTotal;
+  const discountTotal = projectDiscount;
+  const grandTotal = mainProjectSubtotal - discountTotal + accessoryTotal;
 
-  // Accessories are fixed-price items: they are added after the project
-  // discount and are not included in the discount base.
   const summaryRows: Array<[string, number, boolean?]> = [
-    ["Project work subtotal", mainProjectSubtotal],
-    ...(markupTotal ? [["Project markup", markupTotal, false] as [string, number, boolean?]] : []),
-    ...(discountTotal ? [["Discount", discountTotal, false] as [string, number, boolean?]] : []),
-    ...(accessoryTotal ? [["Fixed-price accessories", accessoryTotal, false] as [string, number, boolean?]] : []),
-    ...(labourTotal ? [["Labour and installation", labourTotal, false] as [string, number, boolean?]] : []),
-    ...(transportTotal ? [["Transport", transportTotal, false] as [string, number, boolean?]] : []),
-    ...(serviceTotal ? [["Other services", serviceTotal, false] as [string, number, boolean?]] : []),
+    ["Combined project work", mainProjectSubtotal, true],
+    ...(discountTotal ? [["Discount on project work", discountTotal, false] as [string, number, boolean?]] : []),
+    ...(accessoryTotal ? [["Fixed-price products and selected accessories", accessoryTotal, false] as [string, number, boolean?]] : []),
   ];
 
   const summaryHeight = summaryRows.length * 14 + 45;
@@ -979,7 +963,7 @@ export async function generateCustomerQuotationPdf(data: KBXQuotationData): Prom
       y,
       regular,
       bold,
-      { strong, negative: label === "Discount" }
+      { strong, negative: label.toLowerCase().includes("discount") }
     );
   }
   y = drawFinalTotal(page, grandTotal, y - 2, bold);

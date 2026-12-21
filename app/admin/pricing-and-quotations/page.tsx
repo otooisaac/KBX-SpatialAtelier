@@ -98,6 +98,7 @@ type DoorSpec = {
   handleMaterialId: string;
   leafConstruction: "36mm" | "40mm";
   leafBackMaterialId: string;
+  leafMaterialId?: string;
   architraveWidth: number;
   architraveThickness: number;
   architraveUnitPrice: number;
@@ -134,6 +135,8 @@ type WardrobeBox = {
   drawerCaseDrawers: number;
   drawerCaseMaterialId?: string;
   drawerRail: DrawerRail;
+  /** Optional internal shelf division creating a 50cm top compartment within this box height. */
+  topCompartment50Enabled?: boolean;
   loftEnabled: boolean;
   loftHeight: number;
   loftDoors: number;
@@ -408,7 +411,7 @@ const defaultSpace = (name = "Kitchen"): Space => {
     backMaterialId: "",
     fabricationPanels: [],
     additionalMaterials: [],
-    door: { width: 90, height: 210, quantity: 1, hingesPerDoor: 3, hingeMaterialId: "", handleMaterialId: "", leafConstruction: "36mm", leafBackMaterialId: "",
+    door: { width: 90, height: 210, quantity: 1, hingesPerDoor: 3, hingeMaterialId: "", handleMaterialId: "", leafConstruction: "36mm", leafBackMaterialId: "", leafMaterialId: "",
       architraveWidth: 7, architraveThickness: 18, architraveUnitPrice: 0,
       slidingDoor: false, slidingSets: 0 },
     architraves: [
@@ -899,6 +902,10 @@ function generatedProjectPanels(space: Space, catalogue: CatalogueItem[]): Fabri
       add(`${tag} carcass side panels`, carcassId, carcassDepth, bodyHeight, 2 * quantity);
       add(`${tag} carcass top and bottom`, carcassId, internalW, carcassDepth, 2 * quantity);
       add(`${tag} internal shelves`, carcassId, Math.max(0, internalW - 0.2), Math.max(0, carcassDepth - 2), box.shelves * quantity);
+      // One horizontal divider 50cm below the top; it stays inside the existing box height.
+      if (box.topCompartment50Enabled && bodyHeight > 50) {
+        add(`${tag} 50cm top-compartment horizontal divider`, carcassId, Math.max(0, internalW - 0.2), Math.max(0, carcassDepth - 2), quantity);
+      }
       add(`${tag} back panel`, backId, box.width, bodyHeight, quantity);
       const mainDoorCount = Math.max(0, box.doors + box.glassDoors);
       const doorWidth = box.width / Math.max(1, mainDoorCount);
@@ -1089,7 +1096,7 @@ function calculateFabricationSpace(
   if (space.projectType === "Door") {
     const door = space.door;
     const count = Math.max(0, Math.floor(num(door?.quantity, 1)));
-    const leafMaterial = catalogue.find(item => item.id === (space.doorMaterialId || space.carcassMaterialId));
+    const leafMaterial = catalogue.find(item => item.id === (door?.leafMaterialId || space.doorMaterialId || space.carcassMaterialId));
     const backMaterial = catalogue.find(item => item.id === door?.leafBackMaterialId);
     const leafWidth = num(door?.width, 90);
     const leafHeight = num(door?.height, 210);
@@ -2392,7 +2399,7 @@ export default function PricingAndQuotationsPage() {
     setTab("project");
   };
 
-  const addConstructionSpace = (projectType: "Bed" | "Door") => {
+  const addConstructionSpace = (projectType: "Bed" | "Door" | "TV Unit") => {
     if (!activeSpace) return;
     const existingCount = spaces.filter((item) => item.projectType === projectType).length;
     const construction = defaultSpace(`${projectType} construction ${existingCount + 1}`);
@@ -2404,9 +2411,11 @@ export default function PricingAndQuotationsPage() {
     construction.notes = "";
     if (projectType === "Bed") {
       construction.bed = { ...activeSpace.bed };
-    } else {
+    } else if (projectType === "Door") {
       construction.door = { ...activeSpace.door };
       construction.architraves = (activeSpace.architraves || []).map((item) => ({ ...item, id: uid() }));
+    } else {
+      construction.tvComponents = (activeSpace.tvComponents || []).map((item) => ({ ...item, id: uid() }));
     }
     setSpaces((current) => [...current, construction]);
     setActiveSpaceId(construction.id);
@@ -2582,7 +2591,7 @@ export default function PricingAndQuotationsPage() {
           id: uid(), wallId, width: 60, height: 240, depth: 60, quantity: 1,
           doors: 2, glassDoors: 0, hingesPerDoor: 4, shelves: 2, hangerRails: 1,
           drawerCaseEnabled: false, drawerCaseHeight: 60,
-          drawerCaseDrawers: 3, drawerCaseMaterialId: space.carcassMaterialId, drawerRail: "undermount", loftEnabled: false,
+          drawerCaseDrawers: 3, drawerCaseMaterialId: space.carcassMaterialId, drawerRail: "undermount", topCompartment50Enabled: false, loftEnabled: false,
           loftHeight: 30, loftDoors: 2, loftGlassDoors: 0, loftHingesPerDoor: 2,
           materialId: space.carcassMaterialId, doorMaterialId: space.doorMaterialId,
           backMaterialId: space.backMaterialId,
@@ -3933,6 +3942,7 @@ export default function PricingAndQuotationsPage() {
                     <label><span className={labelClass}>Door leaf height (cm)</span><input className={inputClass} type="number" min="1" value={activeSpace.door.height} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, height: num(e.target.value) } }))} /></label>
                     <label><span className={labelClass}>Number of doors</span><input className={inputClass} type="number" min="1" step="1" value={activeSpace.door.quantity} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, quantity: Math.max(1, Math.floor(num(e.target.value, 1))) } }))} /></label>
                     <label><span className={labelClass}>Door leaf construction</span><select className={inputClass} value={activeSpace.door.leafConstruction} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, leafConstruction: e.target.value as DoorSpec["leafConstruction"] } }))}><option value="36mm">36mm – 2 × 18mm boards</option><option value="40mm">40mm – 2 × 18mm + black 4mm layer</option></select></label>
+                    <label><span className={labelClass}>Door leaf board type (18mm)</span><select className={inputClass} value={activeSpace.door.leafMaterialId || activeSpace.doorMaterialId || activeSpace.carcassMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, leafMaterialId: e.target.value } }))}><option value="">Use default door board</option>{boardItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>
                     {activeSpace.door.leafConstruction === "40mm" && <label><span className={labelClass}>Black 4mm backing board</span><select className={inputClass} value={activeSpace.door.leafBackMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, leafBackMaterialId: e.target.value } }))}><option value="">Select black 4mm board</option>{doorBackingItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>}
                     <label><span className={labelClass}>Door hinge type</span><select className={inputClass} value={activeSpace.door.hingeMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, hingeMaterialId: e.target.value } }))}><option value="">Select door hinge from catalogue</option>{doorHingeItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))} / {item.unit || "piece(s)"}</option>)}</select></label>
                     <label><span className={labelClass}>Door handle / handle set</span><select className={inputClass} value={activeSpace.door.handleMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, door: { ...space.door, handleMaterialId: e.target.value } }))}><option value="">Select door handle from catalogue</option>{doorHandleItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))} / {item.unit || "piece(s)"}</option>)}</select></label>
@@ -4035,8 +4045,10 @@ export default function PricingAndQuotationsPage() {
                               <label><span className={labelClass}>Carcass board</span><select className={inputClass} value={box.materialId || activeSpace.carcassMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, wardrobeBoxes: space.wardrobeBoxes.map(item => item.id === box.id ? { ...item, materialId: e.target.value } : item) }))}><option value="">Select carcass board</option>{boardItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>
                               <label><span className={labelClass}>Door / drawer-front board</span><select className={inputClass} value={box.doorMaterialId || activeSpace.doorMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, wardrobeBoxes: space.wardrobeBoxes.map(item => item.id === box.id ? { ...item, doorMaterialId: e.target.value } : item) }))}><option value="">Use default door board</option>{boardItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>
                               <label><span className={labelClass}>Back-panel board type</span><select className={inputClass} value={box.backMaterialId || activeSpace.backMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, wardrobeBoxes: space.wardrobeBoxes.map(item => item.id === box.id ? { ...item, backMaterialId: e.target.value } : item) }))}><option value="">Select back-panel board</option>{backItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>
+                              <label className="flex items-center gap-2 rounded-lg border p-3 text-sm"><input type="checkbox" checked={!!box.topCompartment50Enabled} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, wardrobeBoxes: space.wardrobeBoxes.map(item => item.id === box.id ? { ...item, topCompartment50Enabled: e.target.checked } : item) }))} />Add 50cm top shelf compartment (within wardrobe height)</label>
                             </div>
 
+                            {box.topCompartment50Enabled && <p className="mt-2 rounded-lg bg-neutral-50 p-3 text-xs text-neutral-600">One horizontal shelf is added 50cm below the top. For a 240cm wardrobe box, the upper compartment is 50cm and the remaining lower space is 190cm. No extra height or loft is added.</p>}
                             <div className="mt-4">
                               <label className="flex items-center gap-2 rounded-lg border p-3 text-sm"><input type="checkbox" checked={box.drawerCaseEnabled} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, wardrobeBoxes: space.wardrobeBoxes.map(item => item.id === box.id ? { ...item, drawerCaseEnabled: e.target.checked } : item) }))} />Include separate drawer case insert</label>
                             </div>
@@ -4102,7 +4114,7 @@ export default function PricingAndQuotationsPage() {
                 </div>
 
                 <div className="rounded-xl border bg-white p-5">
-                  <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">{activeSpace.name} – TV media wall planner</h2><p className="mt-1 text-sm text-neutral-600">Plan each console, tall unit, backdrop, fluted panel, floating shelf and stone worktop as a separate component. Material selection is split into carcass, door/front and back-panel boards.</p></div><button onClick={() => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: [...(space.tvComponents || []), { id: uid(), wallId: space.walls[0]?.id || "", name: "TV console", kind: "TV console", width: 180, height: 45, depth: 45, quantity: 1, divisions: 3, panelWidth: 16, panelLength: 305, panelUnitPrice: 95, hingesPerDoor: 2, drawers: 2, doors: 0, glassDoors: 0, shelves: 1, drawerRail: "undermount", doubleThickness: false, ledEnabled: false, ledLength: 0, materialId: space.carcassMaterialId, doorMaterialId: space.doorMaterialId, backMaterialId: space.backMaterialId, colour: "" }] }))} className="rounded-lg bg-red-800 px-4 py-2 text-sm font-semibold text-white">+ Add TV component</button></div>
+                  <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">{activeSpace.name} – TV media wall planner</h2><p className="mt-1 text-sm text-neutral-600">Plan each console, tall unit, backdrop, fluted panel, floating shelf and stone worktop as a separate component. Material selection is split into carcass, door/front and back-panel boards.</p></div></div>
                 </div>
 
                 {(activeSpace.tvComponents || []).map((component, index) => {
@@ -4128,7 +4140,7 @@ export default function PricingAndQuotationsPage() {
                         {isBackdrop && <label><span className={labelClass}>Backdrop colour / finish</span><input className={inputClass} value={component.colour || ""} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, colour: e.target.value } : item) }))} placeholder="e.g. walnut, matte black" /></label>}
                         {!isFloating && !isBackdrop && <label><span className={labelClass}>Carcass board</span><select className={inputClass} value={component.materialId || activeSpace.carcassMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, materialId: e.target.value } : item) }))}><option value="">Select carcass board</option>{boardItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>}
                         {!isFloating && !isBackdrop && <label><span className={labelClass}>Door / drawer-front board</span><select className={inputClass} value={component.doorMaterialId || activeSpace.doorMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, doorMaterialId: e.target.value } : item) }))}><option value="">Use default door board</option>{boardItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>}
-                        {!isBackdrop && <label><span className={labelClass}>Back-panel board</span><select className={inputClass} value={component.backMaterialId || activeSpace.backMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, backMaterialId: e.target.value } : item) }))}><option value="">Select back-panel material</option>{backItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>}
+                        {!isBackdrop && !isFloating && <label><span className={labelClass}>Back-panel board</span><select className={inputClass} value={component.backMaterialId || activeSpace.backMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, backMaterialId: e.target.value } : item) }))}><option value="">Select back-panel material</option>{backItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label>}
                       </div>}
 
                       {isFloating && <div className="mt-4 rounded-lg border p-3"><label className="mb-3 block max-w-sm"><span className={labelClass}>Shelf colour / finish</span><input className={inputClass} value={component.colour || ""} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, colour: e.target.value } : item) }))} placeholder="e.g. matte white, walnut" /></label><label className="flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={component.doubleThickness} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, doubleThickness: e.target.checked } : item) }))} />Double-fluted 18mm shelf</label><p className="mt-2 text-xs text-neutral-600">{component.doubleThickness ? "36mm total thickness (2 × 18mm boards)." : "18mm total thickness (1 × 18mm board)."} Enter the shelf length and depth above; the cut list uses those exact dimensions.</p><label className="mt-3 block max-w-sm"><span className={labelClass}>Shelf board</span><select className={inputClass} value={component.materialId || activeSpace.carcassMaterialId} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: space.tvComponents.map(item => item.id === component.id ? { ...item, materialId: e.target.value } : item) }))}><option value="">Select shelf board</option>{boardItems.map(item => <option key={item.id} value={item.id}>{itemName(item)} – {money(itemPrice(item))}</option>)}</select></label></div>}
@@ -4137,6 +4149,7 @@ export default function PricingAndQuotationsPage() {
                     </div>
                   );
                 })}
+                <div className="flex flex-wrap justify-end gap-2"><button type="button" onClick={() => addConstructionSpace("TV Unit")} className="rounded-lg border border-red-800 px-4 py-2 text-sm font-semibold text-red-800">+ Add another TV Unit construction</button><button onClick={() => updateSpace(activeSpace.id, space => ({ ...space, tvComponents: [...(space.tvComponents || []), { id: uid(), wallId: space.walls[0]?.id || "", name: "TV console", kind: "TV console", width: 180, height: 45, depth: 45, quantity: 1, divisions: 3, panelWidth: 16, panelLength: 305, panelUnitPrice: 95, hingesPerDoor: 2, drawers: 2, doors: 0, glassDoors: 0, shelves: 1, drawerRail: "undermount", doubleThickness: false, ledEnabled: false, ledLength: 0, materialId: space.carcassMaterialId, doorMaterialId: space.doorMaterialId, backMaterialId: space.backMaterialId, colour: "" }] }))} className="rounded-lg bg-red-800 px-4 py-2 text-sm font-semibold text-white">+ Add TV Unit Component</button></div>
                 <div className="rounded-xl border bg-white p-4"><h3 className="font-semibold">Media equipment, ventilation and installation notes</h3><textarea className={`${inputClass} mt-3`} rows={4} value={activeSpace.notes} onChange={e => updateSpace(activeSpace.id, space => ({ ...space, notes: e.target.value }))} placeholder="TV width/height, soundbar, decoder, console, router, ventilation openings, cable routes, access panels, wall construction and fixing requirements…" /></div>
               </div>
             ) : activeSpace.projectType === "Bed" ? (
