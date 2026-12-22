@@ -2171,6 +2171,10 @@ export default function PricingAndQuotationsPage() {
 
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [editingQuotationId, setEditingQuotationId] = useState<string | null>(null);
+  const [savedQuotations, setSavedQuotations] = useState<any[]>([]);
+  const [quotationSearch, setQuotationSearch] = useState("");
+  const [savedQuotationsLoading, setSavedQuotationsLoading] = useState(false);
   const [pdfDownload, setPdfDownload] = useState<{
     url: string;
     filename: string;
@@ -2859,6 +2863,186 @@ export default function PricingAndQuotationsPage() {
     };
   };
 
+  const refreshSavedQuotations = async () => {
+    setSavedQuotationsLoading(true);
+    try {
+      const response = await fetch("/api/admin/quotations", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      const result = await response.json();
+      if (!response.ok || result.success === false) {
+        throw new Error(result.error || result.message || "Could not load saved quotations.");
+      }
+      const rows = Array.isArray(result.quotations)
+        ? result.quotations
+        : Array.isArray(result.data)
+          ? result.data
+          : Array.isArray(result)
+            ? result
+            : [];
+      setSavedQuotations(rows);
+    } catch (error) {
+      console.error("KBX saved quotations load failed:", error);
+      setMessage(error instanceof Error ? error.message : "Could not load saved quotations.");
+    } finally {
+      setSavedQuotationsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshSavedQuotations();
+  }, []);
+
+  const saveQuotation = async () => {
+    if (!clientName.trim()) {
+      setMessage("Enter the client's name before saving this quotation.");
+      setTab("project");
+      return;
+    }
+
+    setBusy(true);
+    setMessage("");
+    try {
+      // Save the complete editable estimator state. The PDF quotation data is
+      // retained alongside it for reporting, but is not used to rebuild the editor.
+      const quotationSnapshot = quotationData();
+      const snapshot = {
+        // Keep quotation totals at the snapshot root for the existing API's
+        // database summary mapping, while retaining the full editable state.
+        ...quotationSnapshot,
+        schemaVersion: 1,
+        estimator: {
+          spaces,
+          activeSpaceId,
+          clientName,
+          clientPhone,
+          clientEmail,
+          projectName,
+          projectLocation,
+          preparedBy,
+          quotationNumber,
+          issueDate,
+          commencement,
+          duration,
+          notes,
+          labour,
+          transport,
+          otherService,
+          markupPercent,
+          discountPercent,
+          includeStone,
+          ledLength,
+          ledStrip,
+          ledCase,
+          ledCable,
+        },
+        quotation: quotationSnapshot,
+      };
+
+      const response = await fetch("/api/admin/quotations", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(editingQuotationId ? { id: editingQuotationId } : {}),
+          quotationNumber,
+          clientName: clientName.trim(),
+          clientPhone,
+          clientEmail,
+          projectName,
+          projectType: spaces.map((space) => space.projectType).join(", "),
+          projectLocation,
+          payload: snapshot,
+          grandTotal,
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok || result.success === false) {
+        throw new Error(result.error || result.message || "Unable to save quotation.");
+      }
+
+      const saved = result.quotation || result.data || result;
+      const savedId = saved.id || result.id || editingQuotationId;
+      if (savedId) setEditingQuotationId(savedId);
+      const savedNumber = saved.quotation_number || saved.quotationNumber || result.quotationNumber;
+      if (savedNumber) setQuotationNumber(savedNumber);
+      await refreshSavedQuotations();
+      setMessage(
+        editingQuotationId
+          ? `Changes saved as a new revision of ${savedNumber || quotationNumber}.`
+          : `Quotation ${savedNumber || quotationNumber} saved successfully. You can reopen it from Saved Quotations.`
+      );
+    } catch (error) {
+      console.error("KBX quotation save failed:", error);
+      setMessage(error instanceof Error ? error.message : "Unable to save quotation.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openSavedQuotation = async (id: string) => {
+    setBusy(true);
+    setMessage("");
+    try {
+      const response = await fetch(`/api/admin/quotations?id=${encodeURIComponent(id)}`, {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      const result = await response.json();
+      if (!response.ok || result.success === false) {
+        throw new Error(result.error || result.message || "Could not open this quotation.");
+      }
+      const record = result.quotation || result.data || result;
+      const snapshot = record.payload || result.payload || result.revision?.quotation_snapshot || record.quotation_snapshot;
+      const editor = snapshot?.estimator || snapshot;
+      if (!editor || !Array.isArray(editor.spaces) || editor.spaces.length === 0) {
+        throw new Error("This saved quotation does not contain a restorable estimator snapshot. Older PDF-only records cannot be edited in the estimator.");
+      }
+
+      setSpaces(editor.spaces);
+      setActiveSpaceId(editor.activeSpaceId || editor.spaces[0].id || "");
+      setClientName(editor.clientName ?? record.client_name ?? "");
+      setClientPhone(editor.clientPhone ?? record.client_phone ?? "");
+      setClientEmail(editor.clientEmail ?? record.client_email ?? "");
+      setProjectName(editor.projectName ?? record.project_name ?? "");
+      setProjectLocation(editor.projectLocation ?? record.project_location ?? "");
+      setPreparedBy(editor.preparedBy ?? record.prepared_by ?? "KBX Spatial Atelier");
+      setQuotationNumber(record.quotation_number || editor.quotationNumber || quotationNumber);
+      setIssueDate(editor.issueDate || record.issue_date || new Date().toISOString().slice(0, 10));
+      setCommencement(editor.commencement ?? record.commencement ?? "");
+      setDuration(editor.duration ?? record.duration ?? "");
+      setNotes(editor.notes ?? "");
+      setLabour(Number(editor.labour ?? 0));
+      setTransport(Number(editor.transport ?? 0));
+      setOtherService(Number(editor.otherService ?? 0));
+      setMarkupPercent(Number(editor.markupPercent ?? 0));
+      setDiscountPercent(Number(editor.discountPercent ?? 0));
+      setIncludeStone(editor.includeStone ?? true);
+      setLedLength(Number(editor.ledLength ?? 0));
+      setLedStrip(Boolean(editor.ledStrip));
+      setLedCase(Boolean(editor.ledCase));
+      setLedCable(Boolean(editor.ledCable));
+      setEditingQuotationId(record.id || id);
+      setTab("project");
+      setPdfDownload(null);
+      setMessage(`Opened ${record.quotation_number || editor.quotationNumber || "saved quotation"}. Make your changes and click Save Changes to create the next revision.`);
+    } catch (error) {
+      console.error("KBX quotation open failed:", error);
+      setMessage(error instanceof Error ? error.message : "Could not open this quotation.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startNewQuotation = () => {
+    setEditingQuotationId(null);
+    setQuotationNumber(`KBX-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`);
+    setMessage("New quotation started. Your existing saved quotations have not been changed.");
+  };
+
   const generatePdf = async (type: "customer" | "internal") => {
     if (!clientName.trim()) {
       setMessage("Enter the client's name before generating a PDF.");
@@ -3249,6 +3433,26 @@ export default function PricingAndQuotationsPage() {
 
             <button
               type="button"
+              onClick={saveQuotation}
+              disabled={busy}
+              className="rounded-lg bg-red-800 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
+            >
+              {busy ? "Saving…" : editingQuotationId ? "Save Changes" : "Save Quotation"}
+            </button>
+
+            {editingQuotationId && (
+              <button
+                type="button"
+                onClick={startNewQuotation}
+                disabled={busy}
+                className="rounded-lg border border-neutral-300 bg-white px-4 py-2.5 text-sm font-semibold disabled:opacity-50"
+              >
+                New quotation
+              </button>
+            )}
+
+            <button
+              type="button"
               onClick={() => generatePdf("internal")}
               disabled={busy}
               className="rounded-lg border bg-white px-4 py-2.5 text-sm font-semibold disabled:opacity-50"
@@ -3272,6 +3476,58 @@ export default function PricingAndQuotationsPage() {
             {message}
           </div>
         )}
+
+        <section className="rounded-xl border border-neutral-300 bg-white p-4 md:p-5">
+          <div className="flex flex-col justify-between gap-3 md:flex-row md:items-end">
+            <div>
+              <h2 className="text-lg font-bold">Saved Quotations</h2>
+              <p className="mt-1 text-sm text-neutral-500">Find a client, open an existing quotation, and continue editing its revision history.</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                value={quotationSearch}
+                onChange={(event) => setQuotationSearch(event.target.value)}
+                placeholder="Search client or quotation number…"
+                className="w-full rounded-lg border border-neutral-300 px-3 py-2 text-sm md:w-80"
+              />
+              <button
+                type="button"
+                onClick={() => void refreshSavedQuotations()}
+                disabled={savedQuotationsLoading || busy}
+                className="rounded-lg border border-neutral-300 px-3 py-2 text-sm font-semibold disabled:opacity-50"
+              >
+                {savedQuotationsLoading ? "Refreshing…" : "Refresh"}
+              </button>
+            </div>
+          </div>
+          <div className="mt-4 divide-y divide-neutral-200">
+            {savedQuotationsLoading && savedQuotations.length === 0 ? (
+              <p className="py-4 text-sm text-neutral-500">Loading saved quotations…</p>
+            ) : savedQuotations.filter((item) => `${item.client_name || ""} ${item.quotation_number || ""} ${item.project_name || ""}`.toLowerCase().includes(quotationSearch.toLowerCase().trim())).length === 0 ? (
+              <p className="py-4 text-sm text-neutral-500">No saved quotations match your search.</p>
+            ) : (
+              savedQuotations
+                .filter((item) => `${item.client_name || ""} ${item.quotation_number || ""} ${item.project_name || ""}`.toLowerCase().includes(quotationSearch.toLowerCase().trim()))
+                .map((item) => (
+                  <div key={item.id} className="flex flex-col justify-between gap-3 py-3 sm:flex-row sm:items-center">
+                    <div className="min-w-0">
+                      <p className="font-semibold">{item.client_name || "Unnamed client"}</p>
+                      <p className="text-xs text-neutral-500">{item.quotation_number || "No quotation number"} · {item.project_name || "Untitled project"}</p>
+                      <p className="mt-1 text-xs text-neutral-500">{item.status || "draft"} · Revision {item.current_revision_number ?? item.current_version ?? 0} · GH₵ {Number(item.grand_total || 0).toLocaleString("en-GH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void openSavedQuotation(item.id)}
+                      disabled={busy || !item.id}
+                      className="shrink-0 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+                    >
+                      Open / Edit
+                    </button>
+                  </div>
+                ))
+            )}
+          </div>
+        </section>
 
         {pdfDownload && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-green-300 bg-green-50 px-4 py-3 text-sm text-green-900">
