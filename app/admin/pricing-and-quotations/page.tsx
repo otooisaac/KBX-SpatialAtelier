@@ -3038,9 +3038,47 @@ export default function PricingAndQuotationsPage() {
   };
 
   const startNewQuotation = () => {
+    // Start with the same clean estimator defaults as a fresh page visit.
+    // Saved quotations remain in Supabase and in the Saved Quotations list.
+    const freshSpace = defaultSpace();
+    // Keep one fresh project space, but do not carry over the starter cabinet
+    // or any of the previous quotation's configured components.
+    freshSpace.cabinets = [];
+
     setEditingQuotationId(null);
+    setSpaces([freshSpace]);
+    setActiveSpaceId(freshSpace.id);
+
+    setClientName("");
+    setClientPhone("");
+    setClientEmail("");
+    setProjectName("");
+    setProjectLocation("");
+    setPreparedBy("KBX Spatial Atelier");
+
     setQuotationNumber(`KBX-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`);
-    setMessage("New quotation started. Your existing saved quotations have not been changed.");
+    setIssueDate(new Date().toISOString().slice(0, 10));
+
+    setCommencement("");
+    setDuration("");
+    setNotes("");
+
+    setLabour(0);
+    setTransport(0);
+    setOtherService(0);
+    setMarkupPercent(0);
+    setDiscountPercent(0);
+
+    setIncludeStone(true);
+    setLedLength(0);
+    setLedStrip(false);
+    setLedCase(false);
+    setLedCable(false);
+
+    setTab("project");
+    setPdfDownload(null);
+    setMessage("A blank quotation is ready. Your previously saved client quotations are still available below.");
+    void refreshSavedQuotations();
   };
 
   const generatePdf = async (type: "customer" | "internal") => {
